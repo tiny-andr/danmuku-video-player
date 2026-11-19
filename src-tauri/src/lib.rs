@@ -1,23 +1,24 @@
 // Bplayer 桌面版后端：脱离浏览器沙箱，直接以真实路径读盘。
 // - pair_danmaku：视频同目录同名 .xml/.json 配对（xml 优先，忽略大小写）
 // - scan_folder：剧集列表（视频 + 同名弹幕标记）
-// - 视频流走 Tauri 官方 asset 协议（http://asset.localhost，原生支持 Range 跳转）
+// - 视频解码 / 渲染 / 字幕全部交给 mpv.exe 子进程（proc.rs + ipc.rs + hostwnd.rs），
+//   Rust 侧只做进程与 IPC 管理 + Win32 宿主子窗口，不碰任何媒体数据
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use tauri::Manager;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
 
-mod audio_stream;
 mod autostart;
 mod blocking;
-mod mkv_probe;
-mod mkv_sub;
+mod hostwnd;
+mod ipc;
 mod open_file;
-mod pgs_render;
-mod subtitle_text;
-mod transcode;
+mod proc;
 
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "m4v", "webm", "mov", "mkv", "avi", "ts", "flv", "wmv", "mpg", "mpeg",
@@ -36,6 +37,23 @@ fn base_name(name: &str) -> String {
     match name.rfind('.') {
         Some(i) => name[..i].to_string(),
         None => name.to_string(),
+    }
+}
+
+/// 旧版音轨转码缓存标记（加在基名后、扩展名前）：`xxx (AAC).mkv`。
+///
+/// P3 已删掉整条 ffmpeg 转码链，但这个标记**不能跟着删**：老用户磁盘上还留着以前转出来
+/// 的 `xxx (AAC).mkv`，不挡住就会在播放列表里出现「同一部片两个条目」。
+const CACHE_TAG: &str = " (AAC)";
+
+/// 播放列表过滤：基名以 ` (AAC)`（或半成品 ` (AAC).tmp`）结尾的是旧版转码产物。
+fn is_cache_name(name: &str) -> bool {
+    match name.rfind('.') {
+        Some(i) => {
+            let stem = &name[..i];
+            stem.ends_with(CACHE_TAG) || stem.ends_with(&format!("{CACHE_TAG}.tmp"))
+        }
+        None => false,
     }
 }
 
@@ -124,8 +142,8 @@ fn scan_subtitles_impl(video_path: &str) -> Vec<SubFile> {
             if !(stem_lc == base || stem_lc.starts_with(&format!("{base}."))) {
                 continue;
             }
-            if name.contains(" (字幕") || name.contains(" (音轨") || name.contains(transcode::CACHE_TAG) {
-                continue; // 本应用缓存产物，菜单里另有内嵌轨条目
+            if name.contains(" (字幕") || name.contains(" (音轨") || name.contains(CACHE_TAG) {
+                continue; // 旧版缓存产物（老用户磁盘上可能还有），不该出现在字幕菜单里
             }
             out.push(SubFile { name, path: p.to_string_lossy().into_owned() });
         }
@@ -187,34 +205,6 @@ pub(crate) fn read_capped(path: &str, limit: u64) -> Result<Vec<u8>, String> {
     }
     let f = fs::File::open(path).map_err(|e| e.to_string())?;
     read_stream_capped(f, limit)
-}
-
-/// 读取文件字节并以 base64 返回（字幕编码探测用；字幕文件都很小）。
-#[tauri::command]
-async fn read_bytes(path: String) -> Result<String, String> {
-    // 读盘失败本来就是 Err 给前端显示；这里只额外把"线程池异常"也并进同一个 Err 通道。
-    crate::blocking::blocking(move || read_bytes_impl(&path)).await?
-}
-
-fn read_bytes_impl(path: &str) -> Result<String, String> {
-    let bytes = read_capped(path, MAX_READ_BYTES)?;
-    Ok(b64_encode(&bytes))
-}
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-fn b64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64[(n >> 18) as usize & 63] as char);
-        out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
-    }
-    out
 }
 
 /// 在视频同目录找同名弹幕：xml 优先于 json，基名忽略大小写。
@@ -374,8 +364,8 @@ fn scan_folder_impl(dir: &str) -> FolderScan {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             if is_video(&name) {
-                // 跳过本应用的转码缓存产物（原基名 (AAC).mkv），避免播放列表出现重复条目
-                if transcode::is_cache_name(&name) {
+                // 跳过旧版的转码缓存产物（原基名 (AAC).mkv），避免播放列表出现重复条目
+                if is_cache_name(&name) {
                     continue;
                 }
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
@@ -413,16 +403,6 @@ fn read_text_impl(path: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// 探测 MKV/WebM 轨道（音轨 CodecID / 语言 / 标题），供前端开播前提示内核解不了的编码。
-///
-/// 探测函数本来就只吃路径、不碰 Tauri 类型，所以没有再套一层 *_impl。
-#[tauri::command]
-async fn probe_mkv_tracks(path: String) -> Result<mkv_probe::MkvProbe, String> {
-    crate::blocking::blocking(move || mkv_probe::probe(&path)).await?
-}
-
-// 音轨转码缓存命令直接注册 transcode 模块里的实现（见 generate_handler）
-
 #[tauri::command]
 fn pick_video() -> Option<String> {
     rfd::FileDialog::new()
@@ -440,9 +420,9 @@ fn pick_folder() -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
-/// 在资源管理器里打开产物所在目录。
+/// 在资源管理器里打开路径所在目录。
 /// 不用 `/select,` 选中文件：含中文/空格的路径上 explorer 会静默失败，
-/// 而这里的目的就是让用户能找到目录去清理缓存，打开目录足够。
+/// 而这里的目的就是让用户能找到目录，打开目录足够。
 ///
 /// 和上面那批命令一样要 async：`is_dir()` 落在 SMB/断连盘上会卡住，
 /// 而同步命令占的是所有 invoke 共用的那条串行通道，会把后面的请求一起堵住。
@@ -473,42 +453,986 @@ fn reveal_path_impl(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 列出某部片在本目录下已生成的缓存产物（`(音轨N).mka` / `(字幕N).srt`）。
-/// 设置页用它告诉用户缓存到底在哪、有几个，方便手动清理。
-#[tauri::command]
-async fn sidecar_cache_files(video_path: String) -> Vec<String> {
-    crate::blocking::blocking(move || sidecar_cache_files_impl(&video_path))
-        .await
-        .unwrap_or_default()
+// ===========================================================================
+// mpv 内核（P1 骨架）：mpv.exe 子进程 + 命名管道 JSON IPC + Win32 宿主子窗口
+// ===========================================================================
+//
+// 数据流（P0 探针实测通过，见 research/mpv-spike-embed.md）：
+//
+//   主窗口 HWND
+//   ├─ 宿主子窗口（hostwnd.rs，SetWindowPos(HWND_BOTTOM) 压到 z-order 最底）
+//   │    └─ mpv 自己的渲染子窗口（--wid=<宿主 HWND>，mpv 自动铺满宿主客户区）
+//   └─ 透明 WebView2（弹幕 / 控制条 / 菜单，P1 前端侧另行接线）
+//
+// 本进程只做四件事：拉进程、连命名管道、把前端命令翻成 mpv 命令、每 250 ms 把状态
+// 推给前端。解码/渲染/字幕全在 mpv 里，Rust 侧不碰任何媒体数据。
+//
+// 为什么状态是「轮询 + observe 事件」两条路：前端要 4 Hz 的确定性进度（轮询，
+// `mpv://state`），轨道/暂停/音量这类低频但要求及时的变化靠 `property-change` 事件
+// （`mpv://property`）。time-pos 刻意不从事件转发 —— 按帧刷 WebView 事件队列没有意义。
+
+const MPV_EVENT_STATE: &str = "mpv://state";
+const MPV_EVENT_PROPERTY: &str = "mpv://property";
+const MPV_EVENT_INIT_ERROR: &str = "mpv://init-error";
+
+/// 调试开关：设成 1 时 `setup` 不自动拉 mpv（前端显式调 `mpv_init` 仍可用）。
+const MPV_DISABLE_ENV: &str = "BPLAYER_DISABLE_MPV";
+
+/// 状态推送间隔：4 Hz。IPC 轮询本身亚毫秒级，主要成本是 WebView 事件序列化。
+const MPV_PUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// 初始化的属性订阅表：(observe id, 属性名)。
+///
+/// id 只在本连接内有效，从 1 开始（0 是 mpv 给「没带 request_id 的命令」留的）。
+/// 这些属性覆盖 `mpv_status()` 的所有字段 + 轨道切换 + 硬解状态，P2 的轨道菜单直接
+/// 靠 `track-list` / `aid` / `sid` 事件刷新，不用再轮询。
+const OBSERVED_PROPS: &[(i64, &str)] = &[
+    (1, "time-pos"),
+    (2, "duration"),
+    (3, "pause"),
+    (4, "eof-reached"),
+    (5, "speed"),
+    (6, "volume"),
+    (7, "mute"),
+    (8, "track-list"),
+    (9, "aid"),
+    (10, "sid"),
+    (11, "vid"),
+    (12, "width"),
+    (13, "height"),
+    (14, "hwdec-current"),
+];
+
+/// mpv 内核状态。进程 / IPC / 宿主窗口三者同生共死，放在同一把锁里。
+pub struct MpvState {
+    inner: Arc<Mutex<MpvInner>>,
+    /// 初始化串行闸。`setup` 的后台初始化与前端 `mpv_init` 会同时进来；没有它就会各拉
+    /// 一个 mpv.exe（两个进程抢同一个宿主窗口和音频设备，且只有后者能连上管道）。
+    init_lock: Arc<Mutex<()>>,
 }
 
-fn sidecar_cache_files_impl(video_path: &str) -> Vec<String> {
-    let vp = Path::new(video_path);
-    let Some(dir) = vp.parent() else { return Vec::new() };
-    let stem = vp.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    if stem.is_empty() {
-        return Vec::new();
+impl Default for MpvState {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MpvInner::default())),
+            init_lock: Arc::new(Mutex::new(())),
+        }
     }
-    let prefix = format!("{stem} (");
-    let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(&prefix) || name.contains(".tmp.") {
-                continue;
+}
+
+#[derive(Default)]
+struct MpvInner {
+    /// 每次成功初始化 +1。看门狗 / 状态推流线程靠它判断自己是不是上一代的（必须停）。
+    generation: u64,
+    proc: Option<proc::MpvProc>,
+    ipc: Option<Arc<ipc::MpvIpc>>,
+    host_hwnd: isize,
+    /// 前端最后一次要求的视频矩形（物理像素）。用来跳过重复 `MoveWindow`。
+    rect: (i32, i32, i32, i32),
+    /// mpv 画面是否被前端藏起来了（离开播放页时藏，否则最后一帧会挂在首页下面）。
+    video_hidden: bool,
+    alive: bool,
+    /// 最近一次初始化失败原因：命令层拿它解释「为什么不能用」，别只报「未初始化」。
+    last_error: Option<String>,
+}
+
+impl MpvState {
+    /// 关窗时调用：先 `quit` 再兜底 kill，并销毁宿主窗口。
+    ///
+    /// 把子进程/IPC 从锁里 take 出来再 kill —— 等 mpv 退出要几百毫秒，拿着锁等会把
+    /// 同时收尾的其它命令一起卡住。
+    fn shutdown(&self) {
+        let (proc, ipc, host) = {
+            let mut st = lock_inner(&self.inner);
+            st.alive = false;
+            (
+                st.proc.take(),
+                st.ipc.take(),
+                std::mem::take(&mut st.host_hwnd),
+            )
+        };
+        if let Some(mut proc) = proc {
+            proc.kill(ipc.as_deref());
+        }
+        drop(ipc);
+        if host != 0 {
+            let _ = hostwnd::destroy(host);
+        }
+    }
+}
+
+fn lock_inner(inner: &Arc<Mutex<MpvInner>>) -> std::sync::MutexGuard<'_, MpvInner> {
+    // 持锁方只做整体替换 Option / 简单字段写，不存在「半个状态」，中毒直接取回内部值。
+    inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn mpv_inner(app: &AppHandle) -> Arc<Mutex<MpvInner>> {
+    app.state::<MpvState>().inner.clone()
+}
+
+/// 读一帧状态。所有属性都按「读不到就 null」处理：mpv 在 idle / 换片途中会对
+/// `time-pos` / `duration` 回 `property unavailable`，那不是故障，是还没有值。
+///
+/// 13 个属性攒成一批发（`command_batch`）：逐条往返时每条都要等一个 2 ms 的读轮询周期，
+/// 13 条最坏能攒出几十毫秒，而这段代码跑在 250 ms 一次的推送线程上。
+fn read_mpv_status(ipc: &ipc::MpvIpc) -> Value {
+    /// 属性顺序与下面 `json!` 的字段一一对应，改这里必须同步改那里。
+    const PROPS: [&str; 13] = [
+        "time-pos",
+        "duration",
+        "pause",
+        "eof-reached",
+        "speed",
+        "volume",
+        "mute",
+        "width",
+        "height",
+        "aid",
+        "sid",
+        "vid",
+        "hwdec-current",
+    ];
+    let commands: Vec<Vec<Value>> = PROPS
+        .iter()
+        .map(|name| vec![json!("get_property"), json!(name)])
+        .collect();
+    let replies = ipc.command_batch(&commands);
+    let value = |index: usize| -> Value {
+        replies
+            .get(index)
+            .and_then(|reply| reply.clone().ok())
+            .unwrap_or(Value::Null)
+    };
+    json!({
+        "time_pos": value(0),
+        "duration": value(1),
+        "paused": value(2),
+        "eof": value(3),
+        "rate": value(4),
+        "volume": value(5),
+        "muted": value(6),
+        "video_width": value(7),
+        "video_height": value(8),
+        "aid": value(9),
+        "sid": value(10),
+        "vid": value(11),
+        "hwdec": value(12),
+    })
+}
+
+fn null_mpv_status() -> Value {
+    json!({
+        "time_pos": null,
+        "duration": null,
+        "paused": null,
+        "eof": null,
+        "rate": null,
+        "volume": null,
+        "muted": null,
+        "video_width": null,
+        "video_height": null,
+        "aid": null,
+        "sid": null,
+        "vid": null,
+        "hwdec": null,
+        "alive": false,
+    })
+}
+
+/// `mpv_status()` 与 `mpv://state` 共用的同一份 payload。
+fn mpv_status_payload(inner: &Arc<Mutex<MpvInner>>) -> Value {
+    let (ipc, alive) = {
+        let st = lock_inner(inner);
+        (if st.alive { st.ipc.clone() } else { None }, st.alive)
+    };
+    let mut value = match ipc {
+        Some(ipc) => read_mpv_status(&ipc),
+        None => {
+            let mut v = null_mpv_status();
+            // alive 统一在下面写，这里只抹掉占位避免重复插入
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("alive");
             }
-            let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".mka") || lower.ends_with(".srt") {
-                out.push(e.path().to_string_lossy().into_owned());
+            v
+        }
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("alive".to_string(), json!(alive));
+    }
+    value
+}
+
+fn mpv_ipc_handle(inner: &Arc<Mutex<MpvInner>>) -> Result<Arc<ipc::MpvIpc>, String> {
+    let st = lock_inner(inner);
+    if !st.alive {
+        return Err(st
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "mpv 还没初始化（先调用 mpv_init）".to_string()));
+    }
+    st.ipc
+        .clone()
+        .ok_or_else(|| "mpv IPC 未连接（初始化可能只完成了一半）".to_string())
+}
+
+fn mpv_set_prop(inner: &Arc<Mutex<MpvInner>>, name: &str, value: Value) -> Result<(), String> {
+    let ipc = mpv_ipc_handle(inner)?;
+    ipc.set_property(name, value)
+}
+
+/// 切轨（aid/sid/vid）：`None` = 关闭轨，要写成 mpv 的字符串 `"no"`。
+/// 注意**不能写 0**：0 不是「关闭」，mpv 会当成无效轨号返回错误。
+fn mpv_set_track_prop(
+    inner: &Arc<Mutex<MpvInner>>,
+    name: &str,
+    id: Option<i32>,
+) -> Result<(), String> {
+    let value = match id {
+        Some(v) => json!(v),
+        None => json!("no"),
+    };
+    mpv_set_prop(inner, name, value)
+}
+
+fn mpv_command(inner: &Arc<Mutex<MpvInner>>, args: &[Value]) -> Result<Value, String> {
+    let ipc = mpv_ipc_handle(inner)?;
+    ipc.command_args(args)
+}
+
+/// mpv.exe 定位顺序（**不允许硬编码盘符**）：
+/// 1. `BaseDirectory::Resource` 下的 `mpv/mpv.exe`（安装包由 `bundle.resources` 映射进来；
+///    同目录还会带 `vulkan-1.dll` 等依赖，加载器会自己按 exe 目录找，这里不用管）；
+/// 2. `PATH` 里的 `mpv.exe`（开发机常已安装）；
+/// 3. P1 阶段本机跑通用的探针目录 `tmp/spike-embed/mpv/mpv.exe`（从 cwd / 仓库根推导）。
+///
+/// 每一级都先试 `mpv.exe`、再试 `mpv.com`：mpv.exe 是 GUI 子系统程序（`& mpv.exe --version`
+/// 拿不到 stdout 输出），mpv.com 是同一份构建的控制台外壳。GUI 场景用 exe 更干净，
+/// 但个别分发只留了 com，所以按「exe 优先、com 兜底」。
+fn resolve_mpv(app: &AppHandle) -> Result<PathBuf, String> {
+    const NAMES: [&str; 2] = ["mpv.exe", "mpv.com"];
+    let mut tried: Vec<String> = Vec::new();
+
+    // 1) 随包分发
+    let mut resource_candidates = Vec::new();
+    for name in NAMES {
+        if let Ok(p) = app
+            .path()
+            .resolve(&format!("mpv/{name}"), tauri::path::BaseDirectory::Resource)
+        {
+            resource_candidates.push(p);
+        }
+    }
+    if let Some(p) = first_existing(&resource_candidates, &mut tried) {
+        return Ok(p);
+    }
+
+    // 2) PATH
+    for name in NAMES {
+        if let Some(p) = find_in_path(name) {
+            return Ok(p);
+        }
+        tried.push(format!("PATH 里的 {name}"));
+    }
+
+    // 3) 开发期兜底：P0 探针把 mpv 解压在 tmp/spike-embed/mpv/ 下，P1 还没打进安装包。
+    let mut dev_candidates: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.clone());
+        if let Some(parent) = cwd.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        roots.push(repo_root.to_path_buf());
+    }
+    for root in roots {
+        for name in NAMES {
+            dev_candidates.push(root.join("tmp/spike-embed/mpv").join(name));
+        }
+    }
+    if let Some(p) = first_existing(&dev_candidates, &mut tried) {
+        return Ok(p);
+    }
+
+    Err(format!("找不到 mpv.exe，已尝试：{}", tried.join("；")))
+}
+
+/// 按顺序返回第一个存在的文件；`tried` 收全部候选路径，失败时能直接拼出排查清单。
+fn first_existing(candidates: &[PathBuf], tried: &mut Vec<String>) -> Option<PathBuf> {
+    for p in candidates {
+        let s = p.display().to_string();
+        if !tried.contains(&s) {
+            tried.push(s);
+        }
+        if p.is_file() {
+            return Some(p.clone());
+        }
+    }
+    None
+}
+
+fn find_in_path(exe: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 主线程上建宿主子窗口。
+///
+/// `CreateWindowExW` 的父窗口属于 Tauri 事件循环线程，跨线程建子窗口在 Win32 里是
+/// 踩雷区（消息队列归属、父窗口 hook 都按线程走），所以统一丢回主线程建，再等结果。
+fn create_host_on_main(app: &AppHandle) -> Result<isize, String> {
+    let app2 = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<isize, String>>();
+    app.run_on_main_thread(move || {
+        let result = (|| -> Result<isize, String> {
+            let win = app2
+                .get_webview_window("main")
+                .ok_or_else(|| "主窗口还没创建".to_string())?;
+            // windows crate 的 HWND 是 newtype，不能直接当 isize 用；`.0` 取裸指针再转，
+            // 规避 tauri 依赖的 windows 与 windows-sys 版本不一致带来的类型冲突。
+            let parent = win
+                .hwnd()
+                .map_err(|e| format!("取主窗口 HWND 失败：{e}"))?
+                .0 as isize;
+            if parent == 0 {
+                return Err("主窗口 HWND 为空".to_string());
+            }
+            let host = hostwnd::create_host(parent)?;
+            let (w, h) = hostwnd::client_size(parent);
+            hostwnd::set_rect(host, 0, 0, w, h)?;
+            Ok(host)
+        })();
+        let _ = tx.send(result);
+    })
+    .map_err(|e| format!("调度主线程创建宿主窗口失败：{e}"))?;
+    rx.recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "创建宿主窗口超时（主线程 3 秒没有响应）".to_string())?
+}
+
+/// 把 mpv 的 `property-change` 事件转发给前端。
+///
+/// 只在**有事件订阅**时才走这条路（`mpv_init` 里 observe 了 `OBSERVED_PROPS`）；
+/// `time-pos` 不转发：250 ms 的 `mpv://state` 已经覆盖，按帧刷事件只会打爆 WebView。
+fn attach_property_event_bridge(app: &AppHandle, mpv_ipc: &ipc::MpvIpc) {
+    let app = app.clone();
+    mpv_ipc.set_event_handler(Arc::new(move |event: Value| {
+        if event.get("event").and_then(Value::as_str) != Some("property-change") {
+            return;
+        }
+        let name = event.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() || name == "time-pos" {
+            return;
+        }
+        let payload = json!({
+            "name": name,
+            "data": event.get("data").cloned().unwrap_or(Value::Null),
+        });
+        let _ = app.emit(MPV_EVENT_PROPERTY, payload);
+    }));
+}
+
+/// 每 250 ms 读一次状态推给前端。mpv 换代/退出时线程自己停。
+fn spawn_state_push(app: AppHandle, inner: Arc<Mutex<MpvInner>>, generation: u64) {
+    let spawned = std::thread::Builder::new()
+        .name("mpv-state-push".into())
+        .spawn(move || loop {
+            std::thread::sleep(MPV_PUSH_INTERVAL);
+            let mpv_ipc = {
+                let st = lock_inner(&inner);
+                if st.generation != generation || !st.alive {
+                    break; // 换代或已关闭：这是上一代的线程
+                }
+                match st.ipc.clone() {
+                    Some(ipc) => ipc,
+                    None => break,
+                }
+            };
+            if !mpv_ipc.is_alive() {
+                // 连接断了：交给看门狗统一判死并发 `mpv://died`，这里不重复报。
+                break;
+            }
+            let payload = mpv_status_payload(&inner);
+            let _ = app.emit(MPV_EVENT_STATE, payload);
+        });
+    if let Err(e) = spawned {
+        eprintln!("[mpv] 启动状态推送线程失败：{e}");
+    }
+}
+
+/// 真正拉起 mpv 的那一段（调用方必须持有 `MpvState::init_lock`）。
+fn mpv_init_impl(app: &AppHandle, inner: &Arc<Mutex<MpvInner>>) -> Result<(), String> {
+    // 1) 旧实例清场：看门狗判死之后用户重开，state 里可能还留着半死的 proc/ipc。
+    let (old_proc, old_ipc) = {
+        let mut st = lock_inner(inner);
+        st.alive = false;
+        (st.proc.take(), st.ipc.take())
+    };
+    if let Some(mut proc) = old_proc {
+        proc.kill(old_ipc.as_deref());
+    }
+    drop(old_ipc);
+
+    // 2) 宿主子窗口：还在就复用，不在就主线程重建。
+    let host = {
+        let existing = lock_inner(inner).host_hwnd;
+        if existing != 0 && hostwnd::is_window(existing) {
+            existing
+        } else {
+            create_host_on_main(app)?
+        }
+    };
+    let (generation, video_hidden) = {
+        let mut st = lock_inner(inner);
+        st.host_hwnd = host;
+        st.generation += 1;
+        (st.generation, st.video_hidden)
+    };
+    // 沿用上一代的可见性：初始化失败后重试时，不要把用户已经藏起来的画面又弹出来。
+    if video_hidden {
+        let _ = hostwnd::set_visible(host, false);
+    }
+
+    // 3) mpv 可执行文件。
+    let mpv_exe = resolve_mpv(app)?;
+
+    // 4) 进程 + IPC。管道名带 process id + 代际号：重复初始化不会撞上上一代的管道名。
+    let pipe_name = format!("bplayer-mpv-{}-{}", std::process::id(), generation);
+    let mut proc = proc::MpvProc::spawn(host, &pipe_name, &mpv_exe)?;
+    let connected = ipc::MpvIpc::connect(&pipe_name);
+    let mpv_ipc = match connected {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            // 连不上就把进程收掉，别留一个没有控制通道的 mpv 在后台占音频设备。
+            proc.kill(None);
+            return Err(format!("连接 mpv IPC 失败（{pipe_name}）：{e}"));
+        }
+    };
+    eprintln!(
+        "[mpv] 已启动 pid={} exe={} pipe={} host=0x{:X}",
+        proc.pid(),
+        mpv_exe.display(),
+        pipe_name,
+        host as usize
+    );
+
+    // 5) 订阅属性：失败就算初始化失败 —— 上层状态全靠这些属性，缺一条后面全是空值。
+    attach_property_event_bridge(app, &mpv_ipc);
+    for (id, name) in OBSERVED_PROPS {
+        if let Err(e) = mpv_ipc.observe(*id, name) {
+            let err = format!("订阅 mpv 属性 {name} 失败：{e}");
+            proc.kill(Some(mpv_ipc.as_ref()));
+            return Err(err);
+        }
+    }
+
+    // 6) 状态落库 + 起看门狗与状态推流。
+    {
+        let mut st = lock_inner(inner);
+        st.proc = Some(proc);
+        st.ipc = Some(mpv_ipc);
+        st.alive = true;
+        st.last_error = None;
+    }
+    {
+        // 看门狗：进程死了发 mpv://died 并清空 state，避免后续命令打到一个死连接上。
+        let watchdog_inner = inner.clone();
+        let watchdog_app = app.clone();
+        proc::spawn_watchdog(
+            move || {
+                let mut st = lock_inner(&watchdog_inner);
+                if st.generation != generation {
+                    return proc::Probe::Stop; // 换代了：旧看门狗退场
+                }
+                if !st.alive {
+                    return proc::Probe::Stop;
+                }
+                let alive = st.proc.as_mut().map(|p| p.is_alive()).unwrap_or(false);
+                if alive {
+                    proc::Probe::Alive
+                } else {
+                    st.alive = false;
+                    st.ipc = None; // 断开 IPC：还在等回复的命令立刻拿到 Err
+                    proc::Probe::Dead("mpv 进程已退出（崩溃或被外部结束）".to_string())
+                }
+            },
+            move |reason: String| {
+                let _ = watchdog_app.emit("mpv://died", json!({ "reason": reason }));
+            },
+        );
+    }
+    spawn_state_push(app.clone(), inner.clone(), generation);
+    Ok(())
+}
+
+/// 幂等初始化：已经活着直接 Ok；并发调用由 `init_lock` 串行，后到者看到 alive 也 Ok。
+fn ensure_mpv_init(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<MpvState>();
+    if lock_inner(&state.inner).alive {
+        return Ok(());
+    }
+    let _gate = state
+        .init_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if lock_inner(&state.inner).alive {
+        return Ok(());
+    }
+    let inner = state.inner.clone();
+    let result = mpv_init_impl(app, &inner);
+    if let Err(e) = &result {
+        // 失败原文存起来：后续命令用同一句话解释"为什么不能用"，不吞成"未初始化"。
+        lock_inner(&inner).last_error = Some(e.clone());
+    }
+    result
+}
+
+// ---- 命令：初始化 / 开播 / 状态 ----
+
+/// 初始化 mpv 内核（幂等）。失败时返回原始原因，前端 toast 直接显示。
+#[tauri::command]
+async fn mpv_init(app: AppHandle) -> Result<(), String> {
+    crate::blocking::blocking(move || ensure_mpv_init(&app)).await?
+}
+
+/// 打开一个文件（绝对路径）。`start_at > 0` 时从该秒数起播（断点续播）。
+fn mpv_open_impl(inner: &Arc<Mutex<MpvInner>>, path: &str, start_at: f64) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("播放路径为空".to_string());
+    }
+    let mpv_ipc = mpv_ipc_handle(inner)?;
+    // 顺序固定：**先解暂停，再 loadfile**。手机仓踩过的坑：pause 处于 yes 时 loadfile，
+    // 加载完会停在第 0 秒不动（用户以为卡住了）。
+    mpv_ipc.set_property("pause", json!(false))?;
+    mpv_ipc.command_args(&[json!("loadfile"), json!(path), json!("replace")])?;
+    if start_at > 0.0 {
+        // loadfile 返回 success 只代表命令被接受，不代表文件已经进了解码器；紧跟的
+        // `seek` 会回 "no file loaded"。3 秒内每 50 ms 重试，超时把原始错误抛给前端
+        // —— 断点续播静默失效比报错更难查。
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match mpv_ipc.command_args(&[json!("seek"), json!(start_at), json!("absolute")]) {
+                Ok(_) => break,
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!("mpv 跳转到 {start_at:.3} 秒失败：{e}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }
-    out.sort();
-    out
+    Ok(())
+}
+
+#[tauri::command]
+async fn mpv_open(app: AppHandle, path: String, start_at: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_open_impl(&inner, &path, start_at)).await?
+}
+
+/// 当前状态快照；mpv 没起来时字段全 null 且 `alive: false`（不 reject，前端轮询不怕）。
+#[tauri::command]
+async fn mpv_status(app: AppHandle) -> Value {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_status_payload(&inner))
+        .await
+        .unwrap_or_else(|_| null_mpv_status())
+}
+
+/// `track-list` 原样 JSON 字符串（前端 `JSON.parse` 直接用，与手机仓桥面一致）。
+#[tauri::command]
+async fn mpv_tracks(app: AppHandle) -> Result<String, String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        // 用 ipc 的 get_property 直接拿（与 command_batch 是同一套 request 机制），
+        // 属性不可用时 Err 原文交给前端。
+        let value = mpv_ipc_handle(&inner)?.get_property("track-list")?;
+        serde_json::to_string(&value).map_err(|e| format!("序列化 track-list 失败：{e}"))
+    })
+    .await?
+}
+
+// ---- 命令：播放控制 ----
+
+#[tauri::command]
+async fn mpv_play(app: AppHandle) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_set_prop(&inner, "pause", json!(false))).await?
+}
+
+#[tauri::command]
+async fn mpv_pause(app: AppHandle) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_set_prop(&inner, "pause", json!(true))).await?
+}
+
+#[tauri::command]
+async fn mpv_seek_to(app: AppHandle, seconds: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(format!("seek 目标无效：{seconds}"));
+        }
+        mpv_command(
+            &inner,
+            &[json!("seek"), json!(seconds), json!("absolute")],
+        )
+        .map(|_| ())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn mpv_set_rate(app: AppHandle, v: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        if !v.is_finite() {
+            return Err(format!("倍速无效：{v}"));
+        }
+        // mpv 的 speed 下限是 0.01，这里按播放器语义收到 0.05..16，避免 0 或负数把播放卡死。
+        mpv_set_prop(&inner, "speed", json!(v.clamp(0.05, 16.0)))
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn mpv_set_volume(app: AppHandle, v: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        if !v.is_finite() {
+            return Err(format!("音量无效：{v}"));
+        }
+        mpv_set_prop(&inner, "volume", json!(v.clamp(0.0, 100.0)))
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn mpv_set_mute(app: AppHandle, muted: bool) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_set_prop(&inner, "mute", json!(muted))).await?
+}
+
+#[tauri::command]
+async fn mpv_set_aid(app: AppHandle, aid: Option<i32>) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_set_track_prop(&inner, "aid", aid)).await?
+}
+
+#[tauri::command]
+async fn mpv_set_sid(app: AppHandle, sid: Option<i32>) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_set_track_prop(&inner, "sid", sid)).await?
+}
+
+#[tauri::command]
+async fn mpv_set_vid(app: AppHandle, vid: Option<i32>) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_set_track_prop(&inner, "vid", vid)).await?
+}
+
+/// 换片复位：`sid` 是**黏性属性**，上一部手动选的轨号（甚至 `sid=no`）会带到下一部，
+/// 表现为「连播这集没有字幕」。手机仓 AGENTS §7 专门记过这条，换片前必须复位成 auto。
+#[tauri::command]
+async fn mpv_set_sid_auto(app: AppHandle) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_set_prop(&inner, "sid", json!("auto"))).await?
+}
+
+/// 挂外挂音轨（mpv 的 `audio-add`）。桌面侧没有转码链，外挂音轨直接交给 mpv 解码，
+/// `select` 让它立刻切过去（与手机仓桥面 addAudio 的行为一致）。
+#[tauri::command]
+async fn mpv_add_audio(app: AppHandle, path: String) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        if path.trim().is_empty() {
+            return Err("外挂音轨路径为空".to_string());
+        }
+        mpv_command(&inner, &[json!("audio-add"), json!(path), json!("select")]).map(|_| ())
+    })
+    .await?
+}
+
+/// 停止播放（卸载文件、回到 idle）。mpv 进程保持活着，IPC 继续可用。
+fn mpv_stop_impl(inner: &Arc<Mutex<MpvInner>>) -> Result<(), String> {
+    mpv_command(inner, &[json!("stop")]).map(|_| ())
+}
+
+#[tauri::command]
+async fn mpv_stop(app: AppHandle) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_stop_impl(&inner)).await?
+}
+
+// ---- 命令：字幕 ----
+
+/// 挂外挂字幕。`select = true` 立即切到这条，否则只登记（`auto`）。
+#[tauri::command]
+async fn mpv_add_sub(app: AppHandle, path: String, select: bool) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        let flag = if select { "select" } else { "auto" };
+        mpv_command(&inner, &[json!("sub-add"), json!(path), json!(flag)]).map(|_| ())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn mpv_set_sub_delay(app: AppHandle, sec: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        if !sec.is_finite() {
+            return Err(format!("字幕延时无效：{sec}"));
+        }
+        mpv_set_prop(&inner, "sub-delay", json!(sec))
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn mpv_set_sub_scale(app: AppHandle, x: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        if !x.is_finite() || x <= 0.0 {
+            return Err(format!("字幕缩放无效：{x}"));
+        }
+        mpv_set_prop(&inner, "sub-scale", json!(x))
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn mpv_set_sub_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_set_prop(&inner, "sub-visibility", json!(visible))).await?
+}
+
+/// 字幕纵向位置（百分比，0 = 顶部，100 = 底部）。
+#[tauri::command]
+async fn mpv_set_sub_pos(app: AppHandle, pct: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        if !pct.is_finite() {
+            return Err(format!("字幕位置无效：{pct}"));
+        }
+        mpv_set_prop(&inner, "sub-pos", json!(pct.clamp(0.0, 100.0)))
+    })
+    .await?
+}
+
+/// 字幕颜色：`#RRGGBB` 或 `#RRGGBBAA`。空串表示恢复默认（mpv 默认白色不透明），
+/// 因为前端「默认」是存空串的；直接把空串写给 mpv 会报「颜色格式无效」。
+#[tauri::command]
+async fn mpv_set_sub_color(app: AppHandle, color: String) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        let value = normalize_sub_color(&color)?;
+        mpv_set_prop(&inner, "sub-color", json!(value))
+    })
+    .await?
+}
+
+fn normalize_sub_color(color: &str) -> Result<String, String> {
+    let c = color.trim();
+    if c.is_empty() {
+        return Ok("#FFFFFFFF".to_string());
+    }
+    let hex = c
+        .strip_prefix('#')
+        .ok_or_else(|| format!("字幕颜色格式无效（要 #RRGGBB）：{c}"))?;
+    if !(hex.len() == 6 || hex.len() == 8) || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(format!("字幕颜色格式无效（要 #RRGGBB 或 #RRGGBBAA）：{c}"));
+    }
+    Ok(format!("#{}", hex.to_ascii_uppercase()))
+}
+
+/// 字幕描边宽度（`sub-border-size`，像素，mpv 默认 3）。
+#[tauri::command]
+async fn mpv_set_sub_border(app: AppHandle, size: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        if !size.is_finite() {
+            return Err(format!("字幕描边宽度无效：{size}"));
+        }
+        mpv_set_prop(&inner, "sub-border-size", json!(size.clamp(0.0, 100.0)))
+    })
+    .await?
+}
+
+// ---- 命令：视频矩形 ----
+
+fn mpv_set_video_rect_impl(
+    inner: &Arc<Mutex<MpvInner>>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Result<(), String> {
+    let (host, old_rect) = {
+        let st = lock_inner(inner);
+        (st.host_hwnd, st.rect)
+    };
+    if host == 0 {
+        return Err("mpv 宿主窗口还没创建（先调用 mpv_init）".to_string());
+    }
+    let rect = (x, y, w.max(0), h.max(0));
+    if rect != old_rect {
+        hostwnd::set_rect(host, rect.0, rect.1, rect.2, rect.3)?;
+        lock_inner(inner).rect = rect;
+    }
+    // 每次布局都重新压一次 z-order：WebView2 重建容器窗口时新窗口会插到兄弟窗口
+    // 下面（P0 实测），不重新压会给视频盖住 UI。已经是底层时这一步无副作用。
+    hostwnd::keep_bottom(host);
+    Ok(())
+}
+
+/// 摆放视频矩形（物理像素，主窗口客户区坐标）。前端按 `videoPictureBox()` 算好再传。
+#[tauri::command]
+async fn mpv_set_video_rect(app: AppHandle, x: i32, y: i32, w: i32, h: i32) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_set_video_rect_impl(&inner, x, y, w, h)).await?
+}
+
+/// 显示 / 隐藏 mpv 画面（离开播放页必须藏起来，否则最后一帧挂在首页下面）。
+fn mpv_video_visible_impl(inner: &Arc<Mutex<MpvInner>>, visible: bool) -> Result<(), String> {
+    let host = lock_inner(inner).host_hwnd;
+    if host == 0 {
+        return Err("mpv 宿主窗口还没创建（先调用 mpv_init）".to_string());
+    }
+    hostwnd::set_visible(host, visible)?;
+    lock_inner(inner).video_hidden = !visible;
+    Ok(())
+}
+
+#[tauri::command]
+async fn mpv_video_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || mpv_video_visible_impl(&inner, visible)).await?
+}
+
+// ---- 命令：画面几何（cover / fill / 旋转 / 截图） ----
+
+/// `panscan` 归一化：夹到 mpv 的合法区间 0..1；非有限值返回 `None`，调用方直接忽略。
+///
+/// 必须自己夹：实测 mpv 0.42 对越界值（1.5 / -0.5）回 `unsupported format for accessing
+/// property`、属性保持原值 —— 前端滑块算出 1.0000001 就会变成一次失败调用，夹一下就不会。
+fn normalize_panscan(v: f64) -> Option<f64> {
+    if !v.is_finite() {
+        return None;
+    }
+    Some(v.clamp(0.0, 1.0))
+}
+
+/// `video-aspect-override` 归一化：非有限值返回 `None`（忽略）；`<= 0` 表示「恢复自动」，
+/// 必须写字符串 `"no"`。
+///
+/// **不能写 0**：mpv 0.42 手册里 0 是「关闭宽高比处理、按方形像素显示」（deprecated），
+/// `-1` 是「强制用容器比例」（也是 deprecated），两者都不是「自动」。本机实测写 0 读回
+/// `0.0`、写 `"no"` 读回 `-2.0`（= 初始默认值），只有 `"no"` 才是恢复自动。
+/// 证据与渲染对照见 `research/mpv-p2-rust.md` §3。
+fn aspect_override_value(aspect: f64) -> Option<Value> {
+    if !aspect.is_finite() {
+        return None;
+    }
+    if aspect <= 0.0 {
+        return Some(json!("no"));
+    }
+    Some(json!(aspect))
+}
+
+/// `video-rotate` 归一化到 0/90/180/270。
+///
+/// 两个理由：① mpv 这个属性的区间是 0..359，负数 / 360 本机实测直接回
+/// `unsupported format for accessing property`；② 本应用用 `--hwdec=auto-safe`，Windows
+/// 上大概率落到 d3d11va（无 copy-back），那条解码路径**只支持 90° 步进**（手册原文），
+/// 45° 虽然会被接受并存储，但渲染不出来。所以统一吸附到最近的四分之一圈，
+/// 正好在中点的（±45°、±135°…）向上取整。
+fn normalize_rotate(deg: i32) -> i32 {
+    let d = deg.rem_euclid(360);
+    ((d + 45) / 90) % 4 * 90
+}
+
+/// 「裁剪填满」（cover）：`panscan=1.0` 把画面放大到铺满宿主窗口并裁掉溢出部分；
+/// 0 恢复留黑边（contain）。只在画面比例与窗口比例不一致时才有可见效果。
+#[tauri::command]
+async fn mpv_set_panscan(app: AppHandle, v: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || match normalize_panscan(v) {
+        // 非有限值按「忽略」处理：不碰 mpv，也不给前端报错（滑块拖动途中可能出现 NaN）
+        None => Ok(()),
+        Some(clamped) => mpv_set_prop(&inner, "panscan", json!(clamped)),
+    })
+    .await?
+}
+
+/// 「拉伸填满」（fill）：把画面强行拉成给定宽高比。
+/// `aspect > 0` 写 mpv 的 `video-aspect-override`（浮点比率），`aspect <= 0` 恢复自动。
+/// 前端在 fill 模式下传**宿主窗口的宽高比** `w / h`，contain / cover 时传 0。
+#[tauri::command]
+async fn mpv_set_aspect_override(app: AppHandle, aspect: f64) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || match aspect_override_value(aspect) {
+        None => Ok(()),
+        Some(value) => mpv_set_prop(&inner, "video-aspect-override", value),
+    })
+    .await?
+}
+
+/// 画面旋转（先加命令，前端暂未接线）。度数先归一化到 0/90/180/270。
+/// 注意 `0` 不是「绝对不转」，而是「跟随文件自带的 rotation 元数据」—— 这正是默认行为。
+#[tauri::command]
+async fn mpv_set_video_rotate(app: AppHandle, deg: i32) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        mpv_set_prop(&inner, "video-rotate", json!(normalize_rotate(deg)))
+    })
+    .await?
+}
+
+/// `screenshot-to-file` 的参数：路径 + `video` 模式（只要画面，不含字幕 / OSD）。
+///
+/// 路径会被 mpv 做属性展开（手册：Like all input command parameters, the filename is
+/// subject to property expansion），含 `%` / `${...}` 的路径会被改写 —— 缩略图路径由前端
+/// 从视频路径派生，正常不会命中；真命中时 mpv 的报错会原样交给前端。
+fn screenshot_args(path: &str) -> Result<Vec<Value>, String> {
+    let p = path.trim();
+    if p.is_empty() {
+        return Err("截图路径为空".to_string());
+    }
+    Ok(vec![json!("screenshot-to-file"), json!(p), json!("video")])
+}
+
+/// 截图到文件（给以后做缩略图用）。失败原样返回 mpv 的错误：没加载视频时实测是
+/// `mpv 执行 screenshot-to-file 失败：error running command`。
+#[tauri::command]
+async fn mpv_screenshot(app: AppHandle, path: String) -> Result<(), String> {
+    let inner = mpv_inner(&app);
+    crate::blocking::blocking(move || {
+        let args = screenshot_args(&path)?;
+        mpv_command(&inner, &args).map(|_| ())
+    })
+    .await?
 }
 
 /// 当前版本号，直接取 `Cargo.toml` 的 `package.version` —— 和安装包同源，
 /// 发版时把三处版本号改完这里自动跟上，不用再手抄第四处。
+/// 前端首帧画完报到：这时才把窗口显示出来。窗口配置成 visible=false 启动，
+/// 否则 WebView2 还没画出页面时窗口先露出白底（用户实测「启动白屏一下」）。
+/// 后端另有 800ms 兜底 show —— 前端脚本异常时窗口不能一直藏着。
+#[tauri::command]
+fn ui_ready(app: tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
 #[tauri::command]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -518,8 +1442,9 @@ fn app_version() -> String {
 pub fn run() {
     // 单实例 + 命令行参数转发交给官方插件（2.5.x）：
     //   - 它内部同样用命名互斥量（`{identifier}-sim`）在 webview 创建前拦下第二个实例，
-    //     拦它的理由没变：两个实例对同一部片会各起一个 ffmpeg 写同一个 `(音轨N).tmp.mka`，
-    //     产物互相覆盖；关窗时的 cancel_all 也管不到对方进程。
+    //     拦它的理由没变：两个实例会各自 spawn 一个 mpv.exe（抢同一个音频设备、各自的
+    //     宿主子窗口叠在同一个主窗口上），而且两个进程的关窗清理互不覆盖，先关的那个
+    //     不会替对方收尸。
     //   - 关键差别是**它会用 WM_COPYDATA 把第二个进程的 argv 转发给第一个实例**。
     //     以前手写的闸门只会静默 exit(0)，于是「程序已经开着时双击另一个视频」等于
     //     什么都没发生 —— 那比不开还糟。插件失败时只 warn（互斥量建不出来也照样放行），
@@ -547,34 +1472,46 @@ pub fn run() {
             pair_danmaku,
             scan_folder,
             read_text,
-            read_bytes,
             scan_subtitles,
-            probe_mkv_tracks,
-            audio_stream::audio_stream_start,
-            audio_stream::audio_stream_read,
-            audio_stream::audio_stream_stop,
-            audio_stream::audio_stream_state,
-            transcode::transcode_target,
-            transcode::transcode_audio_start,
-            transcode::extract_subtitle_text,
-            transcode::subtitle_to_srt_text,
-            transcode::transcode_audio_cancel,
-            transcode::transcode_cancel_all,
-            transcode::clean_sidecar_tmp,
             autostart::get_autostart,
             autostart::set_autostart,
-            pgs_render::pgs_open,
-            pgs_render::pgs_image,
-            pgs_render::pgs_close,
-            pgs_render::pgs_current,
             pick_video,
             pick_folder,
             reveal_path,
-            sidecar_cache_files
+            // mpv 内核（P1）：名字是前端垫片的调用契约，不要改
+            mpv_init,
+            mpv_open,
+            mpv_status,
+            mpv_tracks,
+            mpv_play,
+            mpv_pause,
+            mpv_seek_to,
+            mpv_set_rate,
+            mpv_set_volume,
+            mpv_set_mute,
+            mpv_set_aid,
+            mpv_set_sid,
+            mpv_set_vid,
+            mpv_set_sid_auto,
+            mpv_add_audio,
+            mpv_add_sub,
+            mpv_set_sub_delay,
+            mpv_set_sub_scale,
+            mpv_set_sub_visible,
+            mpv_set_sub_pos,
+            mpv_set_sub_color,
+            mpv_set_sub_border,
+            mpv_stop,
+            mpv_set_video_rect,
+            mpv_video_visible,
+            // mpv 画面几何（P2）：cover / fill / 旋转 / 截图，命令名即前端契约
+            mpv_set_panscan,
+            mpv_set_aspect_override,
+            mpv_set_video_rotate,
+            mpv_screenshot,
+            ui_ready
         ])
-        .manage(audio_stream::StreamState::default())
-        .manage(transcode::JobState::default())
-        .manage::<pgs_render::PgsState>(std::sync::Mutex::new(None))
+        .manage(MpvState::default())
         .setup(|app| {
             // 窗口标题带上版本号。不写进 tauri.conf.json 是因为那里发版时要手改，
             // 而版本号的唯一真相是 Cargo.toml —— 从这里取永远不会对不上。
@@ -585,12 +1522,22 @@ pub fn run() {
                     env!("CARGO_PKG_VERSION")
                 ));
             }
-            // 随包分发的 ffmpeg 落在资源目录根（tauri.conf.json 的 bundle.resources
-            // 把它映射成 "ffmpeg.exe"）：干净机器 PATH 里没有 ffmpeg，不解析这个路径，
-            // 音轨转码在"干净安装"的机器上就完全不可用。
-            if let Ok(p) = app.path().resolve("ffmpeg.exe", tauri::path::BaseDirectory::Resource) {
-                if p.is_file() {
-                    transcode::set_bundled_ffmpeg(p);
+            // 兜底显示：正常路径是前端首帧画完后调 ui_ready 再 show（避免白屏）。
+            // 前端脚本异常 / 加载失败时这里 800ms 强制显示，否则用户看到的是「程序没启动」。
+            {
+                let handle = app.handle().clone();
+                let spawned = std::thread::Builder::new()
+                    .name("boot-show".into())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(800));
+                        if let Some(win) = handle.get_webview_window("main") {
+                            if !win.is_visible().unwrap_or(true) {
+                                let _ = win.show();
+                            }
+                        }
+                    });
+                if let Err(e) = spawned {
+                    eprintln!("[boot] 兜底显示线程启动失败：{e}");
                 }
             }            // 首次启动：如果是从「打开方式」/文件关联拉起来的，文件路径就在自己的 argv 里。
             // 这时 webview 还没加载完，emit 必然丢，所以只落 state，等前端初始化完
@@ -599,14 +1546,32 @@ pub fn run() {
                 let state = app.state::<open_file::PendingOpen>();
                 *state.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
             }
+            // mpv 内核延迟初始化：主窗口 HWND 在 setup 时已经存在，但 WebView2 的容器窗口
+            // 是异步建的 —— 立刻拉 mpv 会让宿主子窗口的 z-order 被后建的 WebView 容器
+            // 重新排到底下（P0 实测「后建的子窗口排在已有兄弟窗口下面」）。等 300 ms 落位。
+            // 失败不 panic：原因存进 state 并发 `mpv://init-error`，前端调 `mpv_init`
+            // 会拿到同一段错误原文（"不要静默"）。
+            if std::env::var_os(MPV_DISABLE_ENV).is_none() {
+                let handle = app.handle().clone();
+                let spawned = std::thread::Builder::new()
+                    .name("mpv-boot".into())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        if let Err(e) = ensure_mpv_init(&handle) {
+                            let _ = handle.emit(MPV_EVENT_INIT_ERROR, json!({ "message": e }));
+                        }
+                    });
+                if let Err(e) = spawned {
+                    eprintln!("[mpv] 启动后台初始化线程失败：{e}");
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 关窗即杀所有后台子进程（音轨槽 + 字幕槽），不让 ffmpeg 变孤儿
+            // 关窗即收掉 mpv 子进程与宿主子窗口，不要让它们变孤儿（占音频设备 / 文件句柄）
             if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle();
-                app.state::<transcode::JobState>().cancel_all();
-                audio_stream::shutdown(app);
+                app.state::<MpvState>().shutdown();
             }
         })
         .run(tauri::generate_context!())
@@ -827,19 +1792,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn read_text_and_bytes_impl_read_file_and_report_errors() {
-        let dir = scratch("read");
-        let p = touch(&dir, "a.txt");
-        fs::write(&p, b"abcde").unwrap();
-        assert_eq!(read_text_impl(&s(&p)).unwrap(), "abcde");
-        // base64 常量核对，防止哪天把编码器改坏
-        assert_eq!(read_bytes_impl(&s(&p)).unwrap(), "YWJjZGU=");
-        assert!(read_text_impl(&s(&dir.join("nope.txt"))).is_err());
-        assert!(read_bytes_impl(&s(&dir.join("nope.txt"))).is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     /// 上限边界：恰好等于上限要放行（防"正好 64 MB 的弹幕被判超大"），多一个字节才拒。
     /// 用注入的 limit 测，不真造 64 MB 文件；另外单独测"读流时按实际字节数判定"这一层，
     /// 因为 metadata 先验看的是文件声明大小，够不到这条路径。
@@ -874,35 +1826,9 @@ mod tests {
 
         let text = read_text_impl(&s(&big)).unwrap_err();
         assert!(text.contains("上限"), "read_text 超限要给前端可读的 Err：{text}");
-        let bytes = read_bytes_impl(&s(&big)).unwrap_err();
-        assert!(bytes.contains("上限"), "read_bytes 超限要给前端可读的 Err：{bytes}");
 
         // 弹幕超限不是错误：当作这部片没有弹幕，开片流程继续
         assert!(pair_danmaku_impl(&s(&video)).is_none(), "超大弹幕必须静默当作没有");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// 回归：只列本片自己的产物，别的片与半成品不列，结果有序。
-    #[test]
-    fn sidecar_cache_files_impl_only_lists_own_products() {
-        let dir = scratch("sidecar");
-        let video = touch(&dir, "反派 (上).mkv");
-        for n in [
-            "反派 (上) (音轨1).mka",
-            "反派 (上) (音轨2).mka",
-            "反派 (上) (字幕1).srt",
-            "反派 (上) (音轨1).tmp.mka", // 半成品
-            "反派 (上) (备注).mkv",      // 名字套娃但不是产物
-            "反派 (下) (音轨1).mka",     // 别的片
-        ] {
-            touch(&dir, n);
-        }
-        let got = sidecar_cache_files_impl(&s(&video));
-        let names: Vec<String> = got
-            .iter()
-            .map(|p| Path::new(p).file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec!["反派 (上) (字幕1).srt", "反派 (上) (音轨1).mka", "反派 (上) (音轨2).mka"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -927,5 +1853,85 @@ mod tests {
         let subs = tauri::async_runtime::block_on(scan_subtitles(s(&file)));
         assert!(subs.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `panscan`：夹 0..1；非有限值给 `None`（命令直接 Ok、不碰 mpv）。
+    /// 钉住理由：mpv 0.42 对越界值回 `unsupported format for accessing property`
+    /// 且属性保持原值（见 `research/mpv-p2-rust.md` §4.1）。
+    #[test]
+    fn normalize_panscan_clamps_and_ignores_non_finite() {
+        assert_eq!(normalize_panscan(-0.5), Some(0.0));
+        assert_eq!(normalize_panscan(0.0), Some(0.0));
+        assert_eq!(normalize_panscan(0.42), Some(0.42));
+        assert_eq!(normalize_panscan(1.0), Some(1.0));
+        // 前端算出来的「略超 1」必须被夹住，否则 mpv 整个 set 会失败
+        assert_eq!(normalize_panscan(1.0 + f64::EPSILON), Some(1.0));
+        assert_eq!(normalize_panscan(9.9), Some(1.0));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(normalize_panscan(bad), None, "{bad} 应被忽略");
+        }
+    }
+
+    /// `video-aspect-override`：**0（与负数）必须映射成字符串 `"no"`，不能写成数值 0**。
+    /// mpv 里数值 0 = 关闭宽高比处理（按方形像素）、-1 = 强制容器比例，都不是「自动」；
+    /// 实测只有 `"no"` 读回 -2（初始默认值）。这条测试就是防有人「顺手改回 0」。
+    #[test]
+    fn aspect_override_maps_zero_and_negatives_to_no() {
+        assert_eq!(aspect_override_value(0.0), Some(json!("no")));
+        assert_eq!(aspect_override_value(-0.0), Some(json!("no")));
+        assert_eq!(aspect_override_value(-1.0), Some(json!("no")));
+        assert_eq!(aspect_override_value(-1.5), Some(json!("no")));
+
+        // 正数必须透传成 JSON 数字（mpv 属性是浮点类型，实测数字与 "16:9" 都接受）
+        let wide = aspect_override_value(16.0 / 9.0).expect("正数不能被当成忽略");
+        assert!(wide.is_number(), "应写 JSON 数字而不是字符串：{wide}");
+        assert!((wide.as_f64().unwrap() - 16.0 / 9.0).abs() < 1e-12);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(aspect_override_value(bad), None, "{bad} 应被忽略");
+        }
+    }
+
+    /// `video-rotate`：归一化到 0/90/180/270。
+    /// mpv 的属性区间是 0..359（负数 / 360 直接报错），且硬解无 copy-back 时只支持 90° 步进，
+    /// 所以任何度数都必须先吸附再发给 mpv。
+    #[test]
+    fn normalize_rotate_snaps_to_quarter_turns() {
+        for deg in [0, 90, 180, 270] {
+            assert_eq!(normalize_rotate(deg), deg, "{deg}° 应原样保留");
+        }
+        assert_eq!(normalize_rotate(360), 0);
+        assert_eq!(normalize_rotate(720), 0);
+        assert_eq!(normalize_rotate(450), 90);
+        assert_eq!(normalize_rotate(-90), 270);
+        assert_eq!(normalize_rotate(-270), 90);
+
+        // 非 90 倍数吸附到最近的四分之一圈；中点（±45°）统一向上取整，
+        // 所以 -45 与 315（同一角度）必须给同一结果。
+        assert_eq!(normalize_rotate(44), 0);
+        assert_eq!(normalize_rotate(45), 90);
+        assert_eq!(normalize_rotate(46), 90);
+        assert_eq!(normalize_rotate(134), 90);
+        assert_eq!(normalize_rotate(135), 180);
+        assert_eq!(normalize_rotate(315), 0);
+        assert_eq!(normalize_rotate(-45), 0);
+
+        // 极端值不能 panic（用 rem_euclid 而不是 %）
+        assert_eq!(normalize_rotate(i32::MIN), 270);
+        assert_eq!(normalize_rotate(i32::MAX), 90);
+    }
+
+    /// `screenshot-to-file` 的参数形状：必须带 `video` 模式（不含字幕 / OSD），
+    /// 空路径要在碰 mpv 之前就 Err（前端拿到的错误是给 toast 直读的中文）。
+    #[test]
+    fn screenshot_args_trim_path_and_use_video_mode() {
+        let args = screenshot_args("  H:\\tmp\\thumb.png  ").expect("正常路径");
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], json!("screenshot-to-file"));
+        assert_eq!(args[1], json!("H:\\tmp\\thumb.png"), "路径要 trim 后再给 mpv");
+        assert_eq!(args[2], json!("video"), "video 模式 = 不带字幕/OSD");
+        for bad in ["", "   ", "\t\r\n"] {
+            assert!(screenshot_args(bad).is_err(), "空路径必须 Err：{bad:?}");
+        }
     }
 }

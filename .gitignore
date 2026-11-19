@@ -3,3 +3,7 @@ src-tauri/target/
 /src-tauri/gen/schemas
 .tmp-*
 tmp/
+
+# mpv 运行时约 120 MB（mpv.exe + vulkan-1.dll + fonts.conf），不进仓库；
+# 用 scripts/fetch-mpv.ps1 按固定 URL + SHA256 拉取（说明见 research/mpv-bundle.md）
+src-tauri/resources/mpv/

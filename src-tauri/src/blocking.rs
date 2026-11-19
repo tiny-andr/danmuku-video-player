@@ -9,7 +9,7 @@
 // 官方文档（v2.tauri.app/develop/calling-rust，2026-11 核对）要求这类命令声明成
 // `async`，让出通道。但只写 `async` 还不够：async fn 的函数体跑在 tokio worker 上，
 // 里面的阻塞调用仍会饿死异步运行时。真正的阻塞段必须交给 spawn_blocking 的专用线程池
-// —— 这个模块就是那层薄壳，形态与 `pgs_render::pgs_open` 已有的写法一致。
+// —— 这个模块就是那层薄壳，形态与 P1 起的 mpv 命令（如 `mpv_init`）一致。
 
 /// 在阻塞线程池里执行 `f`。
 ///
