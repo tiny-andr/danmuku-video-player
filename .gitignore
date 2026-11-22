@@ -3,3 +3,10 @@ src-tauri/target/
 /src-tauri/gen/schemas
 .tmp-*
 tmp/
+
+# CodeGraph 索引（本机生成的知识图谱库，人人一份，可随时 codegraph index 重建）
+.codegraph/
+
+# mpv 运行时约 120 MB（mpv.exe + vulkan-1.dll + fonts.conf），不进仓库；
+# 用 scripts/fetch-mpv.ps1 按固定 URL + SHA256 拉取（说明见 research/mpv-bundle.md）
+src-tauri/resources/mpv/
