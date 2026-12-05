@@ -674,14 +674,43 @@
   var danmakuList = [];         // 播放器格式弹幕数组
   var debugQueue = [];          // 插件内部队列引用（调试/验证用）
   var seekFlushTimer = null;    // seek 清屏防抖
+  // 上一次真的跳播的落点：同一落点 + 1.5 秒内连着来的 seek 事件只处理一次。
+  // 只比位置不比时间会写窄：补过一次 X 之后，过十分钟再拖回 X 会被当成「同一位置重复」
+  // 跳过，那一次既不重置也不补场（mybili 第一版就栽在这）。
+  var danmakuSeekAt = -1;
+  var danmakuSeekTs = 0;
+  var danmakuTickAt = 0;        // 最近一次 timeupdate 的播放位置（判「是不是真跳」的基准）
+
+  // 原生 seeking 有两个来源，必须分开对待：
+  //   ① 用户点了进度条 / 用了快捷键 → 但这类已经由 art.on('seek') 单独接住了；
+  //   ② 播放大文件时解码跟不上、浏览器自己重新取一段数据 → 位置几乎没动，却会发 seeking。
+  // ②如果也按「跳播」处理，就会凭空补出一屏弹幕（用户观感：没碰进度条，弹幕突然成片出现）。
+  // 所以这里只在位置**真的变了**（超出正常播放推进的容差）时才当作跳播。
+  function scheduleDanmakuFlushOnSeek() {
+    var now = Number(art && art.currentTime) || 0;
+    // 3 秒容差：正常播放时 timeupdate 每 ~250ms 一次、位置只前进零点几秒；
+    // 解码卡顿时的 seeking 位置基本不动。真拖进度条不可能只跳 3 秒以内。
+    if (Math.abs(now - danmakuTickAt) <= 3) return;
+    scheduleDanmakuFlush();
+  }
 
   // 跳转后立即清掉旧画面残留弹幕（插件原版会让旧弹幕滚完才消失）。
   // 防抖 80ms：拖动进度条连续 seek 时只在落点清一次，避免反复全量回收。
+  // 落点确定后调插件的 seekTo()：把「这一刻本该还在屏上」的弹幕直接摆到轨迹半路，
+  // 剩下的时间接着飞完，跟 B站 一致。比在 visible 回调里改 transform 更彻底 ——
+  // 插件内部记账，暂停/继续、窗口缩放都能从当前位置接着走，不会退回右边缘。
   function scheduleDanmakuFlush() {
     clearTimeout(seekFlushTimer);
     seekFlushTimer = setTimeout(function () {
       var p = danmakuPlugin();
-      if (p) p.reset();
+      if (!p || !art) return;
+      var now = Number(art.currentTime) || 0;
+      // 同一落点 + 1.5 秒内只处理一次：连发两个 seek 会把同一批弹幕塞进队列两遍，屏上成对出现
+      if (Math.abs(now - danmakuSeekAt) < 1 && Date.now() - danmakuSeekTs < 1500) return;
+      danmakuSeekAt = now;
+      danmakuSeekTs = Date.now();
+      if (typeof p.seekTo === 'function') p.seekTo(now);
+      else p.reset();  // 插件被换回原版时仍然清屏，只是没有补场
     }, 80);
   }
 
@@ -1164,18 +1193,24 @@
       reapplyDanmakuIfSpanChanged();
     });
     art.on('artplayerPluginDanmuku:loaded', function (q) { debugQueue = q; });
+    // 进度条拖动 / 快进快退键 / 点遮罩跳转 / 末段自动续播 全都走 art.seek 这个 setter，
+    // 它内部才 emit('seek')。直接赋 art.currentTime 不走这条（那种情况由 seeking 兜底）。
+    art.on('seek', scheduleDanmakuFlush);
     art.on('video:ended', function () { if (window.__BplayerNext) window.__BplayerNext(); });
 
     var v = document.querySelector('#player video');
     if (v) {
       v.addEventListener('loadedmetadata', updateVideoInfo);
       v.addEventListener('durationchange', updateVideoInfo);
+      v.addEventListener('timeupdate', function () {
+        danmakuTickAt = Number(v.currentTime) || 0;   // 给 seeking 判「是不是真跳了」用
+      });
       v.addEventListener('timeupdate', updateProgressInfo);
       if (v.readyState >= 1) updateVideoInfo(); // 元数据可能已就绪，防止错过事件
       v.addEventListener('error', function () {
         toast('视频无法播放：浏览器可能不支持该文件的编码（如 MKV / HEVC）', 5000);
       });
-      v.addEventListener('seeking', scheduleDanmakuFlush);
+      v.addEventListener('seeking', scheduleDanmakuFlushOnSeek);
       // 倍速变了同屏时长跟着变（同步视频速度时），去重窗口要重算
       v.addEventListener('ratechange', reapplyDanmakuIfSpanChanged);
     }
@@ -1190,6 +1225,11 @@
 
   function setVideoFromUrl(url, name, size) {
     if (currentVideoName !== name) danmakuLoadToken++; // 作废仍在解析的旧弹幕任务
+    // 换片：跳播基准作废。不清的话新片第一次 seek 可能与上一片的落点比较，
+    // 被当成「同一位置重复」直接跳过，那一次既不重置也不补场。
+    danmakuSeekAt = -1;
+    danmakuSeekTs = 0;
+    danmakuTickAt = 0;
     currentVideoName = name;
     // 停止播放时会把整个播放器藏起来（回到空态占位页）；再次开片要复原。
     // 用 display 而不是靠 z-index 盖：Artplayer 的 .art-bottom 是 z-index:60，

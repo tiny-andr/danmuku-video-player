@@ -292,6 +292,12 @@ var subJob       = { video: '', index: -1, item: null };  // 内嵌字幕任务�
 - **装进插件的队列只有一条路**：`danmakuQueue()` = `densityFilter(dedupeOnScreen(filterDanmaku(danmakuList), danmakuOnScreenSeconds()))`（屏蔽 → 同屏去重 → 密度抽样）。`applyDanmaku()` / 密度面板的「保留 N 条」统计 / `window.Bplayer.density.kept` 全走它，**不要在别处再拼一次 `densityFilter(filterDanmaku(...))`** —— 面板上的数字和实际装进插件的条数会不一致。
 - **隐藏重复弹幕**（默认开，勾选项在「🚫 弹幕屏蔽」浮窗里，跟词库存同一个 `bplayer_block_config`，带 `BLOCK_VER = 2`）：`dedupeOnScreen(list, seconds)` 按时间顺序扫，用 `danmakuKey()`（压空白 + 忽略大小写，**不碰标点**）当键，与上一条**保留**的同文弹幕时间差 < `seconds` 才丢；`seconds` 由 `danmakuOnScreenSeconds()` 给出 = 插件 `option.speed`（开了「同步视频速度」再除以播放倍速，与插件 `get speed()` 同口径）。
 - 速度档位或播放倍速变了要重装（去重窗口跟着变）：`artplayerPluginDanmuku:config` 事件和 `<video>` 的 `ratechange` 事件都调 `reapplyDanmakuIfSpanChanged()`，它比对 `danmakuAppliedSpan` 只在真的变了时才 `applyDanmaku()`；`applyingDanmaku` 挡住 `p.config()` 自己同步发的 config 事件，否则会自我触发成死循环。
+- **跳播补场**（拖动进度条后，本该还在屏上的弹幕直接从半路接着飞，跟 B站 一致）：
+  - 入口是插件新增的 **`p.seekTo(t)`**（`src/vendor/artplayer-plugin-danmuku.js`，文件头有 patch 说明）。它先 `reset()` 把整条队列收回 `wait`，再把 `elapsed = t - time` 落在 `[0, speed)` 里的条目挑进 `states.ready`，并打上 `$skipAt` / `$skipFrac` / `$skipRest` 三个标记。
+  - **几何全在插件里算，不在前端改 transform**。放出时 `update()` 调 `refit()` 按**放出那一刻**的 `currentTime` 重算偏移（`$skipFrac = 已飞 / 在屏`），再用 `roll()` 分两步赋值（先 `transition:none` 摆起点 → 强制回流 → 设终点和剩余时长）。排队延迟几百毫秒也不会偏。
+  - `skipOf`（起点比例）/ `liveFrac`（此刻位置）/ `roll`（两步赋值）这三个几何方法同时被 `continue()`（暂停→继续）和 `resize()` 复用，所以补场弹幕暂停后不会退回右边缘重排——这是 mybili 那版没解决的已知瑕疵。
+  - 触发点有两个，**判据不同**：`art.on('seek')`（进度条/快捷键/点遮罩/自动续播，Artplayer 的 seek setter 才发）直接受理；原生 `seeking` 走 `scheduleDanmakuFlushOnSeek()`，只在「位置相对最近一次 `timeupdate` 超出 3 秒」时才当成跳播。
+  - `scheduleDanmakuFlush()` 里同一落点 + 1.5 秒内只处理一次（`danmakuSeekAt` / `danmakuSeekTs`），否则连发两个 seek 会把同一批弹幕塞进队列两遍、屏上成对出现。换片在 `setVideoFromUrl()` 里把三个基准一起清掉。
 
 ### 3.14 字幕（文本 / 位图 / 样式 / 延时）
 
@@ -373,6 +379,7 @@ Start-Process 'src-tauri\target\release\danmuku-video-player.exe'
 cargo test --lib                     # Rust 单测 83 条，含合成的 MKV / SUP 端到端、argv 解析
 npm run test:audio                   # 前端选轨决策单测（从 index.html 抠真函数跑，不依赖程序）
 npm run test:danmaku                 # 同屏重复弹幕去重的单测（同样抠真函数跑）
+npm run test:seek                    # 跳播补场的判据 + 插件几何（seekTo / refit / roll / liveFrac）
 ```
 
 `cargo test --lib` 里有两条**不需要任何片源**的端到端测试，改 `mkv_sub` / `pgs_render` 时必须靠它们兜底（以前这两条链路只能在真机上用环境变量喂片才跑得到）：
@@ -455,6 +462,10 @@ $env:SPARSE_TEST_SRC='<mkv>'; $env:SPARSE_TEST_TRACK='9'; $env:SPARSE_TEST_ASS='
 **音轨入口与切轨**：`needsAudioEntry()` = `count > 1 || (count > 0 && (dead > 0 || pin))` —— **「有多条可选」本身就是入口的理由**，不能只看「要不要修正」。只看 dead/pin 的后果：5 条全 AC-3、默认轨也对、内核能解的片子（多音轨国配片典型）音轨按钮根本不出现，用户以为文件只有一条轨（2026-11-17 实测）。注意「入口显示」和「要不要接管音频管线」是两件独立的事：同一部片可以 `audioPlan().native === true`（不用接管）却仍然必须给入口。手动切轨按编码分流：`isDeadCodec` 为假就 `-c copy` 抽进 mka（转 AAC 会被 `-ac 2` 把 5.1 压成立体声，用户只是换个语言听，不该顺手降质），为真才转 AAC。`ensureAudioTrack` 里读 `probeTracks[audioIdx].codec` **必须先判空**：探测失败/换片途中它是 null，而在 `fs_stat` 的异步回调里抛 ReferenceError 会被静默吞掉，表现成"点了没反应、胶囊卡在某个百分比"。
 
 **同屏去重不能用插件的 `beforeVisible` 钩子做**：`beforeVisible` 返回 false 的弹幕只是这一帧不显示，它仍留在插件的 ready 池里**每帧重试**，等前一条飞走后又晚点冒出来 —— 表现是「重复弹幕延迟出现」而不是被隐藏。要隐藏就得在**装进插件之前**（`dedupeOnScreen`）直接不进队列。同理 `option.filter` 也不行：它只在 emit 时判一次，被拒的条目照样留在 wait 池里。
+
+**弹幕跳播的两条触发路径判据不同，别合并**：`art.on('seek')` 只由 Artplayer 的 seek setter 发出（进度条/快捷键/点遮罩/自动续播），是可靠的「用户跳播」信号，直接受理；原生 `<video> seeking` **不能**直接当跳播 —— 长视频解码卡顿、浏览器重新取一段数据时它自己也会发，位置几乎没动。按它补场会让用户「没碰进度条，弹幕却突然成片出现」（mybili 第一版的实测 bug）。原生那条必须过 `scheduleDanmakuFlushOnSeek()` 的「位置相对最近一次 `timeupdate` 是否超出 3 秒」判据。Bplayer 里还有第三条路：程序化赋 `art.currentTime`（断点续播、切 AAC 缓存版）**不发** `seek` 事件，正是靠原生 seeking 这条兜住 —— 所以两条都要留。
+
+**补场的位置必须算在插件里，不能在前端 visible 回调里改 transform**：`seekTo()` 只记基准（`$skipAt`），真正的偏移由 `update()` 在**放出那一刻**调 `refit()` 按当时 `currentTime` 重算；`roll()` 必须分两步赋值（`transition:none` 摆起点 → `void offsetWidth` 强制回流 → 设终点+剩余时长）。一次性写终值会让 CSS 从 0 补间，弹幕「滑到半路然后停住」。另：被 `makeWait` 回收的条目一定要清 `$skipAt`/`$skipFrac`/`$skipRest`，否则它会带着上次的已飞时间在将来某个时刻从半路冒出来。
 
 **设置项改默认值**：`localStorage` 里已经存过的旧值会盖住新默认。凡是改默认值，必须同时升 `SETTINGS_VER` / `CONFIG_VER` / `DENSITY_VER` / `SUB_STYLE_VER` 并让旧存档（无版本号）回落到新默认，否则老用户看不到变化。**换了档位集合时，光升版本号还不够**：旧值可能落在新 `<option>` 列表之外，`sel.value = String(旧值)` 会把下拉框置成无选中（面板空白）而样式仍在生效 —— 必须在 `loadSubStyle` 里做显式档位映射（`SUB_SIZE_V1_MAP`，字幕字号 v1→v2 就是这么迁的）。
 
