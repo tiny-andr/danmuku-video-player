@@ -462,6 +462,7 @@
       <button type="button" id="blockClose" title="关闭">✕</button>
     </div>
     <label class="switch"><input type="checkbox" id="blockEnabled" /><span>启用屏蔽</span></label>
+    <label class="switch"><input type="checkbox" id="dedupeEnabled" /><span>隐藏重复弹幕</span></label>
     <textarea id="blockWords" spellcheck="false" placeholder="一行一个屏蔽词&#10;弹幕内容包含该词即被隐藏"></textarea>
     <div class="block-foot">包含屏蔽词的弹幕将不再显示 · 改动即时生效并自动保存</div>
   </div>
@@ -1155,7 +1156,13 @@
     art.on('resize', layoutSubtitle);
     art.on('subtitleAfterUpdate', layoutSubtitle);
 
-    art.on('artplayerPluginDanmuku:config', function (opt) { saveConfig(opt); });
+    art.on('artplayerPluginDanmuku:config', function (opt) {
+      saveConfig(opt);
+      // 速度档位变了 → 在屏时长变了 → 同屏去重的窗口要重算。
+      // 同步的 config 事件由 applyDanmaku 自己触发（applyingDanmaku 挡住），
+      // 只有插件设置面板里改速度才走到这里。
+      reapplyDanmakuIfSpanChanged();
+    });
     art.on('artplayerPluginDanmuku:loaded', function (q) { debugQueue = q; });
     art.on('video:ended', function () { if (window.__BplayerNext) window.__BplayerNext(); });
 
@@ -1169,6 +1176,8 @@
         toast('视频无法播放：浏览器可能不支持该文件的编码（如 MKV / HEVC）', 5000);
       });
       v.addEventListener('seeking', scheduleDanmakuFlush);
+      // 倍速变了同屏时长跟着变（同步视频速度时），去重窗口要重算
+      v.addEventListener('ratechange', reapplyDanmakuIfSpanChanged);
     }
   }
 
@@ -1208,14 +1217,37 @@
     try { Promise.resolve(art.play()).catch(function () {}); } catch (e) {}
   }
 
+  /* 装进插件的队列：屏蔽词 → 同屏去重 → 密度抽样。
+   * 顺序不能换：被屏蔽/被去重的弹幕不占密度配额（否则一秒里十条重复把配额吃光，
+   * 这一秒只剩一种文本）。 */
+  function danmakuQueue() {
+    return densityFilter(dedupeOnScreen(filterDanmaku(danmakuList), danmakuOnScreenSeconds()));
+  }
+
+  // 上次装载用的在屏秒数：速度/倍速变了就得重装（去重窗口跟着变）。
+  var danmakuAppliedSpan = -1;
+  var applyingDanmaku = false;   // 防止 p.config() 同步发的 config 事件回头又触发一次装载
+
   function applyDanmaku() {
     var p = danmakuPlugin();
-    if (p) {
+    if (!p) return;
+    danmakuAppliedSpan = danmakuOnScreenSeconds();
+    applyingDanmaku = true;
+    try {
       // 插件装载队列只读 option.danmuku（插件原始拼写，没有 danmaku 别名）。
       // 传错拼键 config({danmaku:...}) 不会生效，弹幕会一条都不显示。
-      p.config({ danmuku: densityFilter(filterDanmaku(danmakuList)) });
+      p.config({ danmuku: danmakuQueue() });
       p.load();
+    } finally {
+      applyingDanmaku = false;
     }
+  }
+
+  // 速度档位 / 播放倍速变了才重装；没变就不动（重装会让屏幕上正在飞的弹幕闪一下）
+  function reapplyDanmakuIfSpanChanged() {
+    if (applyingDanmaku) return;
+    if (danmakuAppliedSpan === danmakuOnScreenSeconds()) return;
+    applyDanmaku();
   }
 
   function applyDanmakuText(name, text, t0, auto) {
@@ -1286,7 +1318,11 @@
    * danmakuList 始终保存未过滤的全量弹幕，换词库后无需重新解析文件。
    * ------------------------------------------------------------------ */
   var BLOCK_KEY = 'bplayer_block_config';
-  var blockState = { enabled: false, words: '' };
+  // 2：新增 dedupe（隐藏重复弹幕）。老存档没有这个字段，按新默认「开」走，
+  // 不能因为存档里没有就回落成关 —— 换默认值必须升版本号，否则老用户看不到变化。
+  // enabled / words 不是被改默认值的字段，照旧从旧存档沿用（不丢用户的词库）。
+  var BLOCK_VER = 2;
+  var blockState = { enabled: false, words: '', dedupe: true };
   var blockWordsCache = null;   // 去重后的小写词数组，词库变动后置空重建
   var blockInputTimer = null;
 
@@ -1296,12 +1332,14 @@
       if (c) {
         blockState.enabled = !!c.enabled;
         blockState.words = String(c.words || '');
+        if (c.ver === BLOCK_VER && typeof c.dedupe === 'boolean') blockState.dedupe = c.dedupe;
       }
     } catch (e) { /* 损坏的配置按默认关闭处理 */ }
   }
 
   function saveBlockConfig() {
-    try { localStorage.setItem(BLOCK_KEY, JSON.stringify(blockState)); } catch (e) { /* 忽略持久化失败 */ }
+    var c = { enabled: blockState.enabled, words: blockState.words, dedupe: blockState.dedupe, ver: BLOCK_VER };
+    try { localStorage.setItem(BLOCK_KEY, JSON.stringify(c)); } catch (e) { /* 忽略持久化失败 */ }
   }
 
   function blockWords() {
@@ -1326,6 +1364,52 @@
       }
       return true;
     });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 隐藏重复弹幕：同一画面上已经有一条同文的了，后面那条就不放出来。
+   *
+   * 「同画面」= 与上一条**放出来**的同文弹幕时间差 < 一条弹幕的在屏时长（秒）。
+   * 超过这个时长的重复属于不同时段，照常显示 —— 只压当前画面，不做全片去重。
+   * 判定基准是上一条**保留**的那条（不是上一条被丢掉的），否则连着三条重复会
+   * 一条压一条地往后传，屏上还是叠着两条。
+   *
+   * 归一化只压空白和大小写，不碰标点：「666」与「666！」算两条。
+   * 输入必须按时间升序 —— 两个解析入口都 sort 过，filterDanmaku 保持原序。
+   * 不用插件的 beforeVisible 钩子：那里返回 false 的弹幕会留在 ready 池里
+   * 每帧重试，等前一条飞走后又晚点冒出来，表现为「重复弹幕延迟出现」。 */
+  function danmakuKey(text) {
+    return String(text == null ? '' : text).replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function dedupeOnScreen(list, seconds) {
+    if (!blockState.dedupe || !list.length) return list;
+    var span = Number(seconds);
+    if (!(span > 0)) return list;   // 拿不到速度就原样放行，绝不静默清空
+    var last = Object.create(null);  // 文本 → 上一条保留弹幕的时间
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var d = list[i];
+      var key = danmakuKey(d && d.text);
+      var t = Number(d && d.time) || 0;
+      var prev = last[key];
+      if (prev !== undefined && t - prev < span) continue;  // 上一条还在屏上
+      last[key] = t;
+      out.push(d);
+    }
+    return out;
+  }
+
+  // 一条弹幕从进屏到出屏的秒数，与插件 get speed() 同口径：
+  // 开了「同步视频速度」时按播放倍速折算（倍速 2 → 在屏时间减半）。
+  // 插件还没建起来时用默认档（极慢 20 秒），不能退成 0 —— 0 会被 dedupe 当成「不限」。
+  function danmakuOnScreenSeconds() {
+    var p = danmakuPlugin();
+    var opt = (p && p.option) || null;
+    var speed = (opt && typeof opt.speed === 'number') ? opt.speed : 20;
+    var rate = art && Number(art.playbackRate);
+    if (opt && opt.synchronousPlayback && rate > 0) speed = speed / rate;
+    return speed;
   }
 
   function updateBlockMeta() {
@@ -1358,6 +1442,7 @@
       panel.hidden = !opening;
       if (opening) {
         $('blockEnabled').checked = blockState.enabled;
+        $('dedupeEnabled').checked = blockState.dedupe;
         $('blockWords').value = blockState.words;
         updateBlockMeta();
       }
@@ -1374,6 +1459,10 @@
         blockState.words = v;
         applyBlockSettings();
       }, 400);
+    });
+    $('dedupeEnabled').addEventListener('change', function () {
+      blockState.dedupe = this.checked;
+      applyBlockSettings();
     });
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') panel.hidden = true;
@@ -1464,7 +1553,8 @@
     var total = danmakuList.length;
     var limit = densityState.limit;
     if (!total) return;
-    var kept = limit ? densityFilter(filterDanmaku(danmakuList)).length : total;
+    // 与实际装进插件的队列同一口径（屏蔽 → 去重 → 抽样），面板上的数字才不骗人
+    var kept = danmakuQueue().length;
     $('densityStat').textContent =
       '全片 ' + total.toLocaleString() + ' 条 → 保留 ' + kept.toLocaleString() + ' 条' +
       (limit ? ' · 同屏约 ' + Math.round(limit * currentSpeedSeconds()) + ' 条' : '');
@@ -3949,10 +4039,12 @@
     get art() { return art; },
     get danmaku() { return danmakuList; },
     get queue() { return debugQueue; },
-    get block() { return { enabled: blockState.enabled, words: blockWords().length }; },
-    get density() { return { limit: densityState.limit, kept: densityFilter(filterDanmaku(danmakuList)).length }; },
+    get block() { return { enabled: blockState.enabled, words: blockWords().length, dedupe: blockState.dedupe }; },
+    get density() { return { limit: densityState.limit, kept: danmakuQueue().length }; },
     get diag() { return window.__bplayerDiag || []; },
     get filter() { return filterDanmaku; },
+    get dedupe() { return dedupeOnScreen; },
+    get dedupeSpan() { return danmakuOnScreenSeconds(); },
     // 字幕样式/延时诊断：DevTools 里直接看运行时状态（面板控件的 DOM 值不等于运行时值）
     get subtitle() { return { style: subStyle, delayMs: subDelayMs, hasSource: !!subSourceText }; }
   };
