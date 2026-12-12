@@ -9,6 +9,7 @@
     "test:audio": "node tests/audio-plan.mjs",
     "test:danmaku": "node tests/danmaku-dedupe.mjs",
     "test:seek": "node tests/danmaku-seek.mjs",
+    "test:loop": "node tests/loop-mode.mjs",
     "tauri": "tauri"
   },
   "devDependencies": {

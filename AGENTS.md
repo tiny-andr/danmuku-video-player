@@ -15,7 +15,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 
 | 文件 | 职责 |
 |---|---|
-| `src/index.html` (~3700 行) | 整个前端。播放器装配、弹幕、字幕菜单 + 字幕样式/位置/延时、音轨菜单、画面适配、停止播放、断点续播、设置页、拖放、进度胶囊 |
+| `src/index.html` (~3700 行) | 整个前端。播放器装配、弹幕、字幕菜单 + 字幕样式/位置/延时、音轨菜单、画面适配、循环方式（齿轮菜单）、停止播放、断点续播、设置页、拖放、进度胶囊 |
 | `src/vendor/artplayer.js` | 播放器内核，本地副本，**不要改** |
 | `src/vendor/artplayer-plugin-danmuku.js` | 弹幕插件，本地副本，只在必要时打补丁（`.orig.js` 保留原版） |
 | `src-tauri/src/lib.rs` | 命令注册、选文件/选文件夹、目录扫描、`reveal_path`、`sidecar_cache_files` |
@@ -251,6 +251,7 @@ set_autostart(enable) -> Result<bool, String>
 | 1492 | 画面适配 `applyFitMode` / `videoPictureBox` |
 | 1511 | 字幕样式 / 位置 / 延时的纯函数部分（不碰 DOM，可离线单测） |
 | 1644 | 停止播放（回到空态） |
+| ~1850 | 循环方式挂进齿轮菜单 `mountLoopSetting`（`art.setting.add`） |
 | 1945 | 音轨编码探测 + 外挂音轨（audio-track 插件） |
 | 2274 | 流式音轨（MSE） |
 | 2607 | 音轨菜单 |
@@ -264,7 +265,7 @@ set_autostart(enable) -> Result<bool, String>
 主要运行时状态：
 
 ```js
-var appSettings  = { autoAudio: true, autoSubtitle: true, fit: 'contain' };  // 齿轮页
+var appSettings  = { autoAudio: true, autoSubtitle: true, fit: 'contain', loop: 'list' };  // 设置页 + 齿轮菜单里的循环方式
 var art          = null;      // Artplayer 实例
 var danmakuList  = [];        // 播放器格式的弹幕数组
 var subSourceText = '';       // 当前字幕的原始 SRT（改延时要在它上面重做位移）
@@ -351,10 +352,26 @@ probeTracks (probe_mkv_tracks 产出，可能 null)
 ### 3.17 断点续播 / 设置 / 进度胶囊 / 命令行打开
 
 - **断点续播**：`bplayer_resume` 存 `{ path, position, duration, updatedAt }` 数组。播放中每 5 秒节流写一次，`ended` 时删除该条，读取时丢弃 30 天前的记录。点开有记录的视频先问「继续 / 从头」。
-- **设置页**：`bplayer_settings`（`autoAudio` / `autoSubtitle` / `fit` / 常亮 / 自启动），改动即存，带 `SETTINGS_VER` 并在读取时对字段做白名单回落。
+- **设置页**：`bplayer_settings`（`autoAudio` / `autoSubtitle` / `fit` / `loop` / 常亮 / 自启动），改动即存，带 `SETTINGS_VER`（当前 5）并在读取时对字段做白名单回落。v4 存档没有 `loop`，按新默认（列表循环）走一次，其余三项照旧保留。
 - **字幕面板**：`bplayer_subtitle_style`（字号 / 颜色 / 描边 / 位置 / 延时），**只有点「保存」才写**，预览即时生效但不落盘、不跨片。
 - **进度胶囊**：底部浮层，显示 `音轨转换 xx%` / `字幕抽取中`；`syncPill()` 按 `audioJob` / `subJob` 两组状态渲染，点它 = `transcode_cancel_all()`。
 - **命令行 / 文件关联**：启动后 `invoke('take_open_file')` 取首次参数；运行中监听 `bplayer://open-file` 事件换片。
+
+### 3.18 循环方式（播完去哪）
+
+入口是控制栏右下角那个齿轮（Artplayer 自带的 setting 面板）：`createPlayer` 里 `mountLoopSetting()` 用 `art.setting.add()` 挂一项「循环方式」，子面板三选一（列表循环 / 单集循环 / 随机播放），父项右侧显示当前档位；选中即写 `bplayer_settings` 的 `loop`（`SETTINGS_VER` 5）。画面适配仍是控制栏那个独立按钮 `ctlFit`，点一下轮换三档。
+
+```js
+function nextEpisodeIndex(mode, cur, len, rnd)   // 纯函数，可离线单测
+// 返回 >= 0 的集序号 = 换到那一集；调用方发现它等于当前集（或拿到 -1）就原地重播
+```
+
+- `list`（默认）：`(cur + 1) % len` —— **末集播完回到第一集**（旧行为是播完最后一集就停）。
+- `one`：永远返回 `cur` → 原地重播（`art.currentTime = 0` + `art.play()`，不重载、不弹提示）。
+- `shuffle`：在「除当前集以外的 `len-1` 个」里等概率挑（`rnd` 传 `Math.random`，测试里传确定值）。
+- `cur` / `len` 不合法（没有播放列表、当前片不在列表里）一律 `-1` → 原地重播：任何一种循环方式都**不能悄悄停住**。
+- 调用点是 `art.on('video:ended')` → `window.__BplayerNext()`（`initDesktop` 内）。换集走 `desktopLoadVideo(ep.path, null, next)`，并接 `.catch` 弹提示 —— 换集失败不能变成 unhandled rejection（画面停住却没有任何提示）。
+- 换集与原地重播都发生在 `ended` 之后：原生 `ended` 监听已经删掉续播记录，所以重播不会重新弹「继续 / 从头」。
 
 ## 4. 构建与验证
 
@@ -380,6 +397,7 @@ cargo test --lib                     # Rust 单测 83 条，含合成的 MKV / S
 npm run test:audio                   # 前端选轨决策单测（从 index.html 抠真函数跑，不依赖程序）
 npm run test:danmaku                 # 同屏重复弹幕去重的单测（同样抠真函数跑）
 npm run test:seek                    # 跳播补场的判据 + 插件几何（seekTo / refit / roll / liveFrac）
+npm run test:loop                    # 循环方式决策（nextEpisodeIndex：三档去向 + 非法输入）
 ```
 
 `cargo test --lib` 里有两条**不需要任何片源**的端到端测试，改 `mkv_sub` / `pgs_render` 时必须靠它们兜底（以前这两条链路只能在真机上用环境变量喂片才跑得到）：
@@ -467,7 +485,13 @@ $env:SPARSE_TEST_SRC='<mkv>'; $env:SPARSE_TEST_TRACK='9'; $env:SPARSE_TEST_ASS='
 
 **补场的位置必须算在插件里，不能在前端 visible 回调里改 transform**：`seekTo()` 只记基准（`$skipAt`），真正的偏移由 `update()` 在**放出那一刻**调 `refit()` 按当时 `currentTime` 重算；`roll()` 必须分两步赋值（`transition:none` 摆起点 → `void offsetWidth` 强制回流 → 设终点+剩余时长）。一次性写终值会让 CSS 从 0 补间，弹幕「滑到半路然后停住」。另：被 `makeWait` 回收的条目一定要清 `$skipAt`/`$skipFrac`/`$skipRest`，否则它会带着上次的已飞时间在将来某个时刻从半路冒出来。
 
-**设置项改默认值**：`localStorage` 里已经存过的旧值会盖住新默认。凡是改默认值，必须同时升 `SETTINGS_VER` / `CONFIG_VER` / `DENSITY_VER` / `SUB_STYLE_VER` 并让旧存档（无版本号）回落到新默认，否则老用户看不到变化。**换了档位集合时，光升版本号还不够**：旧值可能落在新 `<option>` 列表之外，`sel.value = String(旧值)` 会把下拉框置成无选中（面板空白）而样式仍在生效 —— 必须在 `loadSubStyle` 里做显式档位映射（`SUB_SIZE_V1_MAP`，字幕字号 v1→v2 就是这么迁的）。
+**播完不能静默停住**：`ended` 的去向只有两处 —— 换集或原地重播。三种循环方式（列表 / 单集 / 随机）都必须落在其中一条上，没有播放列表或当前片不在列表里时 `nextEpisodeIndex()` 返回 `-1` → 原地重播。**不要把「没有下一集就什么都不做」加回来**（那是旧行为：播完最后一集就停）。随机播放**不能挑回当前集** —— 挑回当前集等于单集循环，用户会以为随机没生效；实现上是在 `len-1` 个候选里取再跳过当前集的位置。
+
+**换集失败要有提示**：`__BplayerNext` 里 `desktopLoadVideo(...)` 必须接 `.catch` 弹 toast。不接的话，文件被删 / 网络盘断连时换集 reject 会变成 unhandled rejection，用户只看到画面停住、没有任何提示。
+
+**齿轮菜单只认 `art.setting.add()`**：控制栏右下角那个齿轮是 Artplayer 的 setting 面板，条目只有两个来源 —— `option.playbackRate / aspectRatio / flip / subtitleOffset` 生成的内置项，和 `option.settings` / `art.setting.add()` 传进去的自定义项。自己在控制栏塞按钮（`mountFitControl` 那种）**不会**出现在齿轮里，编译出来看着就是「改了代码齿轮没变化」。自定义项的 `onSelect` 要挂在**父项**上（叶子被点时 Artplayer 拿它的返回值刷新父项右侧文案）。
+
+**设置项改默认值**：`localStorage` 里已经存过的旧值会盖住新默认。凡是改默认值，必须同时升 `SETTINGS_VER` / `CONFIG_VER` / `DENSITY_VER` / `SUB_STYLE_VER` 并让旧存档（无版本号）回落到新默认，否则老用户看不到变化。**换了档位集合时，光升版本号还不够**：旧值可能落在新 `<option>` 列表之外，`sel.value = String(旧值)` 会把下拉框置成无选中（面板空白）而样式仍在生效 —— 必须在 `loadSubStyle` 里做显式档位映射（`SUB_SIZE_V1_MAP`，字幕字号 v1→v2 就是这么迁的）。循环方式进存档时同理：`SETTINGS_VER` 升到 5，v4 存档没有 `loop` 字段就落到新默认（列表循环），其余三项照旧保留。
 
 **收敛段（done / stop / error）最容易漏，且漏得对称**：2026-11-18 的工程控制论评审扫出 9 处 P0/P1，全部集中在"回路的最后一步"——done 归属确认、stop 的状态复位、error 的收尾。规律是：**同一个受控状态有多条退出路径时，清理往往只写在其中一条上**（stop 有 blob 回收而换片没有；then 收胶囊而 catch 不收；ended 复位续播令牌而 stop 不复位；字幕有 pickSeq 而音轨没有）。加任何"进入"逻辑时，先数一遍这个状态有几条退出路径，再逐条写清理 —— 不对称就是缺陷。
 **声明级 fail-closed ≠ 代码级 fail-closed**：AGENTS.md 写着"任何一条 cue 解析失败→整轨拒绝"，代码里却有 `if let Some(x)` 无 else 的静默旁路（P0）。写"绝不静默"这类承诺时，顺带把承诺对应的**每个分支**过一遍，并配一条单元测试钉住；没测试的承诺通常已经有洞。

@@ -604,8 +604,9 @@
   // 3：画面适配模式（fit）进存档。必须升版本号 —— 旧存档没有 fit 字段，
   // 不升的话 localStorage 里的旧值会盖住新默认，老用户永远拿不到新的默认。
   // 4：字幕自动转换改成默认开。
-  var SETTINGS_VER = 4;
-  var appSettings = { autoAudio: true, autoSubtitle: true, fit: 'contain' };
+  // 5：循环方式（loop）进存档。默认「列表循环」—— 以前播完最后一集就自动停，没有开关可调。
+  var SETTINGS_VER = 5;
+  var appSettings = { autoAudio: true, autoSubtitle: true, fit: 'contain', loop: 'list' };
 
   // 画面适配三档。contain 是唯一不变形的模式，所以是默认值：
   // 以前 `.art-video` 没有任何 object-fit 规则，浏览器初始值就是 fill ——
@@ -622,14 +623,57 @@
     return '适应';
   }
 
+  // 循环方式三档：决定「当前片播完之后去哪」。
+  // 默认列表循环（末集播完回到第一集）—— 旧行为是播完最后一集就停，没有开关可调。
+  var LOOP_MODES = [
+    { value: 'list', label: '列表循环' },
+    { value: 'one', label: '单集循环' },
+    { value: 'shuffle', label: '随机播放' },
+  ];
+  function isLoopMode(v) { return v === 'list' || v === 'one' || v === 'shuffle'; }
+  function loopLabel(v) {
+    for (var i = 0; i < LOOP_MODES.length; i++) if (LOOP_MODES[i].value === v) return LOOP_MODES[i].label;
+    return '列表循环';
+  }
+
+  /* 播完后的去向（纯函数，不碰 DOM / 不读全局状态，所以能离线单测）。
+   * 返回 >= 0 的集序号 = 换到那一集；调用方发现它等于当前集（或拿到 -1）就原地重播。
+   * cur / len 不合法（没有播放列表、当前片不在列表里）一律 -1：这时「列表」只有当前这一部，
+   * 任何一种循环方式都只能是原地重播，不存在「停下」。 */
+  function nextEpisodeIndex(mode, cur, len, rnd) {
+    if (!isLoopMode(mode)) mode = 'list';       // 存档被改坏 / 传了未知档位：按默认走
+    if (!(len > 0) || !(cur >= 0) || cur >= len) return -1;
+    if (mode === 'one') return cur;             // 单集循环：还是这一集
+    if (mode === 'shuffle') {
+      if (len === 1) return cur;                // 只有一集可挑
+      var r = typeof rnd === 'function' ? Number(rnd()) : Math.random();
+      r = r - Math.floor(r);                    // 夹进 [0,1)，NaN / 负数都落到 0
+      if (!(r >= 0) || r >= 1) r = 0;
+      // 在「除当前集以外的 len-1 个」里等概率挑：先在 0..len-2 里取，再跳过当前集的位置
+      var pick = Math.floor(r * (len - 1));
+      if (pick > len - 2) pick = len - 2;
+      if (pick >= cur) pick += 1;
+      return pick;
+    }
+    return (cur + 1) % len;                     // 列表循环：末集回到第一集
+  }
+
   function loadAppSettings() {
     try {
       var c = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {};
-      // 4 版存档：三项都读。
+      // 5 版存档：四项都读。
       if (c.ver === SETTINGS_VER) {
         appSettings.autoAudio = !!c.autoAudio;
         appSettings.autoSubtitle = !!c.autoSubtitle;
-        if (isFitMode(c.fit)) appSettings.fit = c.fit; // 白名单：存档被改坏就回默认
+        if (isFitMode(c.fit)) appSettings.fit = c.fit;   // 白名单：存档被改坏就回默认
+        if (isLoopMode(c.loop)) appSettings.loop = c.loop;
+        return;
+      }
+      // 4 版存档：用户真调过的三项照旧保留；循环方式这一版才加，落到新默认（列表循环）。
+      if (c.ver === 4) {
+        appSettings.autoAudio = !!c.autoAudio;
+        appSettings.autoSubtitle = !!c.autoSubtitle;
+        if (isFitMode(c.fit)) appSettings.fit = c.fit;
         return;
       }
       // 3 版存档：存进去的 autoSubtitle=false 是当时的默认值，不是用户主动关的，
@@ -649,6 +693,7 @@
         autoAudio: appSettings.autoAudio,
         autoSubtitle: appSettings.autoSubtitle,
         fit: appSettings.fit,
+        loop: appSettings.loop,
         ver: SETTINGS_VER,
       }));
     } catch (e) { /* 忽略持久化失败 */ }
@@ -1173,6 +1218,7 @@
     mountDensityControl();   // 弹幕密度入口挂在控制栏右列（齿轮左边）
     mountFitControl();       // 画面适配入口，挂在密度按钮左边
     mountStopControl();      // 停止播放，挂在左列最前面（播放按钮左边）
+    mountLoopSetting();      // 循环方式：挂进齿轮菜单（Artplayer 自带 setting 面板）
 
     // 字幕样式/位置：开播就套上存档那套，并在这些时机重排。
     // loadedmetadata 才知道真实画面尺寸；object-fit 变化不改变元素尺寸（ResizeObserver
@@ -1797,6 +1843,35 @@
     // 左列最前面（播放按钮左边）：停止在播放之前，和 VLC/PotPlayer 的顺序一致；
     // 右列已经被弹幕密度、画面适配占满，再塞会挤掉全屏那些图标。
     box.insertBefore(btn, box.firstChild);
+  }
+
+  // ---- 循环方式：挂进 Artplayer 自带的齿轮菜单（控制栏右下角那个 ⚙） ----
+  // 齿轮面板的条目只有两个来源：option.playbackRate / aspectRatio / flip / subtitleOffset
+  // 生成的内置项，和 option.settings / art.setting.add() 传进去的自定义项。
+  // 自己在控制栏塞一个按钮不会让它出现在齿轮里 —— 要进齿轮必须走 add()。
+  var LOOP_ICON = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<polyline points="17 1 21 5 17 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<path d="M3 11V9a4 4 0 0 1 4-4h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<polyline points="7 23 3 19 7 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<path d="M21 13v2a4 4 0 0 1-4 4H3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function mountLoopSetting() {
+    art.setting.add({
+      width: art.constructor.SETTING_ITEM_WIDTH,
+      name: 'loop',
+      html: '循环方式',
+      icon: LOOP_ICON,
+      tooltip: loopLabel(appSettings.loop),   // 右侧显示当前档位，和「播放速度 / 正常」同一种样式
+      selector: LOOP_MODES.map(function (m) {
+        return { name: 'loop-' + m.value, value: m.value, html: m.label, default: m.value === appSettings.loop };
+      }),
+      // onSelect 挂在父项上：叶子被点时 Artplayer 先把父项 tooltip 设成叶子文案，再用这里的返回值覆盖
+      onSelect: function (item) {
+        appSettings.loop = item.value;
+        saveAppSettings();
+        return item.html;
+      }
+    });
   }
 
   /* ---- 字幕样式（字号 / 颜色 / 描边 / 位置）与延时 ----
@@ -3889,12 +3964,27 @@
     }
     bindSubtitleStylePanel();
 
-    // 播完自动下一集
+    // 播完之后按循环方式决定去向（列表循环 / 单集循环 / 随机播放）。
+    // 以前这里只在「还有下一集」时切集，否则什么都不做（播完最后一集就停）。
+    // 现在任何一种循环方式都不能悄悄停住：换过去还是当前这一集（单集循环、列表只有一集）、
+    // 或者根本没有播放列表，都原地重播。
+    function replayCurrent() {
+      if (!art || !art.video) return;
+      try { art.currentTime = 0; } catch (e) { }
+      try { Promise.resolve(art.play()).catch(function () { }); } catch (e) { }
+    }
+
     window.__BplayerNext = function () {
-      if (currentEpIndex >= 0 && currentEpIndex + 1 < playlist.length) {
-        toast('自动播放下一集：' + clipName(playlist[currentEpIndex + 1].name));
-        desktopLoadVideo(playlist[currentEpIndex + 1].path, null, currentEpIndex + 1);
-      }
+      if (!currentVideoPath) return;
+      var next = nextEpisodeIndex(appSettings.loop, currentEpIndex, playlist.length, Math.random);
+      var ep = next >= 0 ? playlist[next] : null;
+      if (!ep || next === currentEpIndex) { replayCurrent(); return; }
+      toast((appSettings.loop === 'shuffle' ? '随机播放：' : '自动播放下一集：') + clipName(ep.name));
+      // 换集失败（文件被删 / 网络盘断连）不能变成 unhandled rejection：
+      // 那样用户只会看到画面停住、没有任何提示。
+      Promise.resolve(desktopLoadVideo(ep.path, null, next)).catch(function (e) {
+        toast('切换失败：' + clipName(String(e), 40), 7000);
+      });
     };
 
     // 拖拽：Tauri 给真实路径（文件夹=播放列表；视频=零授权配对）
