@@ -491,6 +491,10 @@ $env:SPARSE_TEST_SRC='<mkv>'; $env:SPARSE_TEST_TRACK='9'; $env:SPARSE_TEST_ASS='
 
 **齿轮菜单只认 `art.setting.add()`**：控制栏右下角那个齿轮是 Artplayer 的 setting 面板，条目只有两个来源 —— `option.playbackRate / aspectRatio / flip / subtitleOffset` 生成的内置项，和 `option.settings` / `art.setting.add()` 传进去的自定义项。自己在控制栏塞按钮（`mountFitControl` 那种）**不会**出现在齿轮里，编译出来看着就是「改了代码齿轮没变化」。自定义项的 `onSelect` 要挂在**父项**上（叶子被点时 Artplayer 拿它的返回值刷新父项右侧文案）。
 
+**切集不弹信息提示**（2026-12-13 用户确认）：自动配对弹幕、没配到同名弹幕、自动换集、扫目录这四种**不再弹 toast** —— 每切一集弹一条只是遮挡画面，条数 / 片名 / 集数在右上角芯片、底部信息栏、播放列表侧栏里一直可见。**别把它们加回来**。错误类（失败 / 没声音 / 找不到文件）照旧弹。
+
+**提示挂在播放器左上角**：`#toastStack` 放在 `#stage` 里用绝对定位（`left:16px; top:16px`），不压画面正中。改回 `position: fixed` 居中等于把提示重新盖在画面上。
+
 **设置项改默认值**：`localStorage` 里已经存过的旧值会盖住新默认。凡是改默认值，必须同时升 `SETTINGS_VER` / `CONFIG_VER` / `DENSITY_VER` / `SUB_STYLE_VER` 并让旧存档（无版本号）回落到新默认，否则老用户看不到变化。**换了档位集合时，光升版本号还不够**：旧值可能落在新 `<option>` 列表之外，`sel.value = String(旧值)` 会把下拉框置成无选中（面板空白）而样式仍在生效 —— 必须在 `loadSubStyle` 里做显式档位映射（`SUB_SIZE_V1_MAP`，字幕字号 v1→v2 就是这么迁的）。循环方式进存档时同理：`SETTINGS_VER` 升到 5，v4 存档没有 `loop` 字段就落到新默认（列表循环），其余三项照旧保留。
 
 **收敛段（done / stop / error）最容易漏，且漏得对称**：2026-11-18 的工程控制论评审扫出 9 处 P0/P1，全部集中在"回路的最后一步"——done 归属确认、stop 的状态复位、error 的收尾。规律是：**同一个受控状态有多条退出路径时，清理往往只写在其中一条上**（stop 有 blob 回收而换片没有；then 收胶囊而 catch 不收；ended 复位续播令牌而 stop 不复位；字幕有 pickSeq 而音轨没有）。加任何"进入"逻辑时，先数一遍这个状态有几条退出路径，再逐条写清理 —— 不对称就是缺陷。

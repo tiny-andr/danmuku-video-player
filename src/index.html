@@ -118,10 +118,12 @@
   body.dragover #player { box-shadow: inset 0 0 0 3px rgba(139, 92, 246, .7); }
   /* 提示改成容器 + 动态节点：以前只有一个 toast 节点，后一条提示会改写前一条的文本并
      重置计时器，连发两条时用户只看得见最后一条（「已挂载字幕」被「同步完成」吃掉）。
-     容器只负责居中与排列，每条提示各自管自己的寿命和倒计时条。 */
+     容器只负责定位与排列，每条提示各自管自己的寿命和倒计时条。
+     2026-12-13 用户要求：提示不再压在画面正中，改挂播放器左上角 —— 节点放在 #stage 里
+     绝对定位，跟着播放器走；工具栏换行也不会压到按钮上。 */
   .toast-stack {
-    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
-    display: flex; flex-direction: column; gap: 10px; align-items: center;
+    position: absolute; left: 16px; top: 16px;
+    display: flex; flex-direction: column; gap: 10px; align-items: flex-start;
     z-index: 99; pointer-events: none; max-width: min(80vw, 760px);
   }
   .toast {
@@ -427,6 +429,8 @@
       <span class="resume-text">上次看到 <b id="resumeTime">--:--</b></span>
       <button type="button" class="resume-btn primary" id="resumeContinue">继续播放</button>
     </div>
+    <!-- 提示容器：放在播放器里绝对定位（见 .toast-stack），弹在画面左上角而不是正中 -->
+    <div class="toast-stack" id="toastStack"></div>
   </div>
 
   <div class="infobar" id="infobar" hidden>
@@ -535,7 +539,6 @@
     <ul class="pl-list" id="plList"></ul>
   </aside>
 </div>
-<div class="toast-stack" id="toastStack"></div>
 
   <div class="settings-mask" id="settingsMask" hidden>
     <div class="settings-modal" role="dialog" aria-label="设置">
@@ -1347,10 +1350,9 @@
     $('infobar').hidden = false;
     $('infoCount').textContent = list.length.toLocaleString() + ' 条';
     $('infoParse').textContent = ms + ' ms';
-    // 自动配对和手动加载合并成一条提示：以前「已自动加载同名弹幕」和「已装载 N 条」
-    // 前后脚各弹一次，一次开片就多占一格，看着像发生了两件事。
-    if (auto) toast('已自动加载同名弹幕 · ' + list.length.toLocaleString() + ' 条');
-    else toast('已装载 ' + list.length.toLocaleString() + ' 条弹幕');
+    // 自动配对不弹提示：每切一集都弹一条「已自动加载同名弹幕」只是遮挡画面，条数在
+    // 右上角芯片和底部信息栏里一直可见；只有用户手动拖入 / 选择弹幕才给一条反馈。
+    if (!auto) toast('已装载 ' + list.length.toLocaleString() + ' 条弹幕');
   }
 
   /* 弹幕解析任务代际：切换视频/清空后，过期解析结果直接丢弃。
@@ -3742,19 +3744,13 @@
         var pairPath = / \(AAC\)\.mkv$/i.test(name) ? path.replace(/ \(AAC\)\.mkv$/i, '.mkv') : path;
         var pair = await invoke('pair_danmaku', { videoPath: pairPath });
         if (seq !== videoLoadSeq) return 0; // 已换片，丢弃
-        if (normPath(currentVideoPath) !== normPath(path)) return 0; // 已换片，丢弃；下面的 toast / clearDanmaku 也不能执行
+        if (normPath(currentVideoPath) !== normPath(path)) return 0; // 已换片，丢弃；下面的 clearDanmaku 也不能执行
         // B4：pair_danmaku 要读盘（网络盘可达数秒），这期间用户可能已经手动拖入弹幕。
-        // 晚到的自动结果直接丢弃：不清空他挂的内容、不弹「已自动加载同名弹幕」。
+        // 晚到的自动结果直接丢弃：不清空他挂的内容。
         if (danmakuManual) return seq;
-        if (pair) {
-          // 同名配对只有这一个结果（xml 优先于 json），文件名没有辨识价值；
-          // 「自动加载」和「装载条数」并成一条，别再各弹一次。
-          desktopLoadDanmaku(pair.name, pair.text, true);
-        } else {
-          clearDanmaku();
-          // 不写片名：用户刚打开的就是这部片，名字又长，写出来只会把提示撑成两行
-          toast('当前目录下找不到同名弹幕文件（xml / json）', 4200);
-        }
+        // 自动配对不弹提示（没配到也不弹「找不到同名弹幕」）：每切一集都弹只是遮挡画面。
+        if (pair) desktopLoadDanmaku(pair.name, pair.text, true);
+        else clearDanmaku();
       }
       return seq;
     }
@@ -3791,8 +3787,7 @@
       try { d = await invoke('pick_folder'); } catch (e) { toast('选择文件夹失败：' + clipName(String(e), 40), 7000); return; }
       if (!d) return;
       try {
-        var scan = await loadPlaylist(d, true);
-        if (scan) toast('已加载播放列表 · ' + playlist.length + ' 集'); // 被更新的扫描取代时 scan 为 null
+        await loadPlaylist(d, true);   // 不弹「已加载播放列表」：集数在播放列表侧栏里一直可见
       } catch (e) {
         // scan_folder 失败（权限不足 / 网络盘断连 / 路径过长）以前会静默变成 unhandled rejection
         toast('读取文件夹失败：' + clipName(String(e), 40), 8000);
@@ -3979,7 +3974,7 @@
       var next = nextEpisodeIndex(appSettings.loop, currentEpIndex, playlist.length, Math.random);
       var ep = next >= 0 ? playlist[next] : null;
       if (!ep || next === currentEpIndex) { replayCurrent(); return; }
-      toast((appSettings.loop === 'shuffle' ? '随机播放：' : '自动播放下一集：') + clipName(ep.name));
+      // 自动换集不弹提示：画面自己就换了，片名在信息栏里，弹出来只是遮挡画面。
       // 换集失败（文件被删 / 网络盘断连）不能变成 unhandled rejection：
       // 那样用户只会看到画面停住、没有任何提示。
       Promise.resolve(desktopLoadVideo(ep.path, null, next)).catch(function (e) {
@@ -4004,9 +3999,7 @@
       var st = await invoke('fs_stat', { path: paths[0] });
       if (drop !== dropSeq || dropVideoSeq !== videoLoadSeq) return; // 已有更新的操作，本次作废
       if (st.kind === 'dir') {
-        var scan = await loadPlaylist(paths[0], true);
-        if (!scan || drop !== dropSeq || dropVideoSeq !== videoLoadSeq) return;
-        toast('已加载播放列表「' + scan.label + '」· ' + playlist.length + ' 集');
+        await loadPlaylist(paths[0], true);
         return;
       }
       var video = null, dan = null, sub = null;
