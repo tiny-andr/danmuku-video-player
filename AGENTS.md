@@ -15,7 +15,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 
 | 文件 | 职责 |
 |---|---|
-| `src/index.html` (~3700 行) | 整个前端。播放器装配、弹幕、字幕菜单 + 字幕样式/位置/延时、音轨菜单、画面适配、循环方式（齿轮菜单）、停止播放、断点续播、设置页、拖放、进度胶囊 |
+| `src/index.html` (~3700 行) | 整个前端。播放器装配、弹幕、字幕菜单 + 字幕样式/延时、音轨菜单、画面适配、循环方式（齿轮菜单）、停止播放、断点续播、设置页、拖放、进度胶囊 |
 | `src/vendor/artplayer.js` | 播放器内核，本地副本，**不要改** |
 | `src/vendor/artplayer-plugin-danmuku.js` | 弹幕插件，本地副本，只在必要时打补丁（`.orig.js` 保留原版） |
 | `src-tauri/src/lib.rs` | 命令注册、选文件/选文件夹、目录扫描、`reveal_path`、`sidecar_cache_files` |
@@ -251,7 +251,7 @@ set_autostart(enable) -> Result<bool, String>
 |---|---|
 | ~600–1500 | 状态与工具（`appSettings`、`$()`、`toast()`、`invoke` 包装）、播放器装配 `createPlayer` |
 | 1492 | 画面适配 `applyFitMode` / `videoPictureBox` |
-| 1511 | 字幕样式 / 位置 / 延时的纯函数部分（不碰 DOM，可离线单测） |
+| 1511 | 字幕样式 / 延时的纯函数部分（不碰 DOM，可离线单测） |
 | 1644 | 停止播放（回到空态） |
 | ~1850 | 循环方式挂进齿轮菜单 `mountLoopSetting`（`art.setting.add`） |
 | 1945 | 音轨编码探测 + 外挂音轨（audio-track 插件） |
@@ -316,7 +316,7 @@ var subJob       = { video: '', index: -1, item: null };  // 内嵌字幕任务�
 
 **自动挂载优先级**（`autoSubtitle` 开时）：外挂（精确同名 / 语言后缀变体 / 拖入）> 内嵌 `default` 轨 > 唯一一条内嵌文本轨 > 位图兜底 > 静默。一条候选都没有时**不弹任何提示**。
 
-**样式**：字号 32/38/44（默认 32）/ 颜色 / 描边 / 位置走 CSS 变量（`--art-subtitle-font-size`、`--art-subtitle-bottom` 等），必须用 `setProperty`（Artplayer 的 `style()` 对自定义属性静默失效）。字号**只对文本字幕有效**：srt/vtt/ass/ssa 统一先转 SRT 再渲染，ASS 自带的字号样式转换时就被剥掉；PGS 是位图，只随可见画面等比缩放，字号/颜色/描边对它无效。位置按 `videoPictureBox()` 反算的**可见画面**摆放，不是窗口。
+**样式**：字号 32/38/44（默认 32）/ 颜色 / 描边走 CSS 变量（`--art-subtitle-font-size`、`--art-subtitle-bottom` 等），必须用 `setProperty`（Artplayer 的 `style()` 对自定义属性静默失效）。字号**只对文本字幕有效**：srt/vtt/ass/ssa 统一先转 SRT 再渲染，ASS 自带的字号样式转换时就被剥掉；PGS 是位图，只随可见画面等比缩放，字号/颜色/描边对它无效。位置固定叠在画面内底部、按 `videoPictureBox()` 反算的**可见画面**摆放（不是窗口）—— 2026-12-13 起去掉了「画面下方」选项和整行位置选择，`subtitleLayout()` 只剩这一种布局；字幕底边离画面底边 = 可见画面高的 **5%**（`SUB_BOTTOM_RATIO`，同一天从固定 12px 改成比例，用户要求"先 5% 看看，不好再调"）；控制栏显示时 vendor 还会再抬 `--art-control-height`（46px）。**样式改动即保存**：每个控件改完立刻 `saveSubStyle()`，「重置为默认」同样落盘；同一天去掉了「保存」按钮，不再有"未保存的预览"状态（`resetSubtitleStylePreview` 随之删除）。
 
 **延时**：`shiftSrtTimes(text, deltaMs)` 在**文本层**整体位移时间戳后重建 blob 再 `switch()`（重建时**不传 `name`**，否则 Artplayer 会弹「切换字幕」notice）。原文必须留档，否则每拖一次就在已位移的文本上再位移一次。
 
@@ -342,7 +342,7 @@ probeTracks (probe_mkv_tracks 产出，可能 null)
 | **B copy** | `isDeadCodec` 为假（AC-3 / E-AC-3 / PCM） | `transcode_audio_start` 带 `copy: true`，`-c:a copy` 抽 mka 挂外挂音轨（5.1 原样保留） |
 | **C 流式转码** | `isDeadCodec` 为真（DTS / TrueHD…） | `audio_stream_start` + MSE 边转边播；失败回落整段转码 |
 
-**双记账位**：`audioJob` / `subJob` 各自记 video + 序号，`transcode://progress|done|error|cancelled` 一律按 `p.kind` 分流、只比对该组自己的 video。胶囊由 `syncPill()` 统管，两组都空才隐藏。
+**双记账位**：`audioJob` / `subJob` 各自记 video + 序号，`transcode://progress|done|error|cancelled` 一律按 `p.kind` 分流、只比对该组自己的 video。记账位仍是两组（字幕后台抽取的归属判定全靠 `subJob`），但**胶囊只剩音轨一颗**（2026-12-13 用户要求去掉字幕胶囊），由 `syncPill()` 按 `audioJob` 收放。
 
 ### 3.16 画面适配与层定位
 
@@ -355,8 +355,8 @@ probeTracks (probe_mkv_tracks 产出，可能 null)
 
 - **断点续播**：`bplayer_resume` 存 `{ path, position, duration, updatedAt }` 数组。播放中每 5 秒节流写一次，`ended` 时删除该条，读取时丢弃 30 天前的记录。点开有记录的视频先问「继续 / 从头」。
 - **设置页**：`bplayer_settings`（`autoAudio` / `autoSubtitle` / `fit` / `loop` / 常亮 / 自启动），改动即存，带 `SETTINGS_VER`（当前 5）并在读取时对字段做白名单回落。v4 存档没有 `loop`，按新默认（列表循环）走一次，其余三项照旧保留。UI 只剩三个勾选项 + 版本号：2026-12-13 删掉了全部 `settings-desc` 说明、两条 `settings-path`（产物路径 + 「打开位置 / 打开视频目录」按钮）和底部 `settings-foot`，连带 `fillSidecarPath` / `openSidecarPath` 一起删掉 —— **不要加回来**，用户明确说这些说明是多余的。
-- **字幕面板**：`bplayer_subtitle_style`（字号 / 颜色 / 描边 / 位置 / 延时），**只有点「保存」才写**，预览即时生效但不落盘、不跨片。
-- **进度胶囊**：底部浮层，显示 `音轨转换 xx%` / `字幕抽取中`；`syncPill()` 按 `audioJob` / `subJob` 两组状态渲染，点它 = `transcode_cancel_all()`。
+- **字幕面板**：`bplayer_subtitle_style`（字号 / 颜色 / 描边 / 延时），**改动即保存**（2026-12-13 起去掉「保存」按钮，预览与落盘同时发生）。
+- **进度胶囊**：只剩音轨一颗（`⏳ 后台处理音轨 xx% · 已写字节`），挂在**画面右下角、控制栏上方**（`#pillStack` 放在 `#stage` 里，`right:16px; bottom:72px`）；点它 = `transcode_cancel_all()`（音轨和字幕两个槽一起取消）。字幕抽取 / PGS 解析的「处理中」只用左上角 toast，**不要再加回字幕胶囊** —— 后端不发 subtitle 的 progress，胶囊上只有一句文案，和 toast 重复（2026-12-13 用户要求）。
 - **命令行 / 文件关联**：启动后 `invoke('take_open_file')` 取首次参数；运行中监听 `bplayer://open-file` 事件换片。
 
 ### 3.18 循环方式（播完去哪）
@@ -466,7 +466,7 @@ $env:SPARSE_TEST_SRC='<mkv>'; $env:SPARSE_TEST_TRACK='9'; $env:SPARSE_TEST_ASS='
 
 **被取消/让位必须发 `transcode://cancelled`**：这条路径以前是静默清理，前端等不到 `done`，字幕的"加载中"状态会永远挂着。payload `{ kind, video, index }`（音轨的 index 序列化成 null）。
 
-**前端按 kind 双记账位**：`audioJob { video, ordinal }` / `subJob { video, index, item }`，progress / done / error 一律按 `p.kind` 分流，只比对该组自己的 video。**不要退回单组 `transcodeVideo` 当全局闸门** —— 音轨 done 会把它清空，随后到达的字幕 done 就被当成过期事件丢掉（内嵌字幕永远不挂载）。pill 用 `syncPill()`，两组都空才隐藏。
+**前端按 kind 双记账位**：`audioJob { video, ordinal }` / `subJob { video, index, item }`，progress / done / error 一律按 `p.kind` 分流，只比对该组自己的 video。**不要退回单组 `transcodeVideo` 当全局闸门** —— 音轨 done 会把它清空，随后到达的字幕 done 就被当成过期事件丢掉（内嵌字幕永远不挂载）。pill 只剩音轨一颗，用 `syncPill()` 按 `audioJob` 收放（字幕胶囊 2026-12-13 已删）。
 
 **`transcode://cancelled` 只做提示，不清记账位**：片内换轨时旧任务的 cancelled 先到、新任务 done 后到，在事件里清账会让新 done 认领不上。状态清理归发起方（换片 / 点 pill 的 `transcode_cancel_all` 回调），不依赖事件。
 
@@ -479,7 +479,7 @@ $env:SPARSE_TEST_SRC='<mkv>'; $env:SPARSE_TEST_TRACK='9'; $env:SPARSE_TEST_ASS='
 **字幕延时在 SRT 文本层做，不在 cue 对象上**：`mountSubtitleText` 把原文留档到 `subSourceText`，延时用 `shiftSrtTimes(text, deltaMs)` 整体位移时间戳后重建 blob 再 `switch()`。重建时**不要传 `name`**（Artplayer 会因此弹一条「切换字幕：xxx」notice）。原文必须留档，否则每拖一次延时就在已位移的文本上再位移一次，越拖越偏。
 
 **字幕自动挂载优先级**：外挂（精确同名 / 语言后缀变体 / 拖入的都算）> 内嵌 `default` 轨 > 唯一一条内嵌文本轨 > 位图兜底 > 静默。**不要退回「精确同名 > 内嵌默认 > 变体外挂 > 位图」的四级排序** —— 只要目录里有外挂字幕就该用它，不该因为后缀差个 `.chs` 就退而去抽内嵌（抽内嵌要读整遍文件）。内嵌只认 `default` 标记，多条都没标默认时不替用户选。一条候选都没有时静默返回，**不弹任何提示**。改这块跑 `H:\tmp\bplayer-audit\subtitle-automount-test.mjs`。
-**三类存档语义别混**：`bplayer_settings`（齿轮页开关，改动即存）、`bplayer_subtitle_style`（字幕样式，**只有点「保存」才写**，预览即时生效但不落盘、不跨片）、`bplayer_resume`（播放位置，自动 5 秒节流存、`ended` 删、30 天过期）。新增任何一个存档都要带 `ver` 字段并对字段做白名单回落。配套的 `subtitleManual` / `danmakuManual` 令牌：**只有非空的手动选择才置位** —— 取消对话框、空结果、关闭字幕、清空弹幕都不置位，否则自动匹配会永久失效。
+**三类存档语义别混**：`bplayer_settings`（齿轮页开关，改动即存）、`bplayer_subtitle_style`（字幕样式，同样**改动即存** —— 2026-12-13 起去掉了「保存」按钮；延时仍永不落盘）、`bplayer_resume`（播放位置，自动 5 秒节流存、`ended` 删、30 天过期）。新增任何一个存档都要带 `ver` 字段并对字段做白名单回落。配套的 `subtitleManual` / `danmakuManual` 令牌：**只有非空的手动选择才置位** —— 取消对话框、空结果、关闭字幕、清空弹幕都不置位，否则自动匹配会永久失效。
 
 **音轨入口与切轨**：`needsAudioEntry()` = `count > 1 || (count > 0 && (dead > 0 || pin))` —— **「有多条可选」本身就是入口的理由**，不能只看「要不要修正」。只看 dead/pin 的后果：5 条全 AC-3、默认轨也对、内核能解的片子（多音轨国配片典型）音轨按钮根本不出现，用户以为文件只有一条轨（2026-11-17 实测）。注意「入口显示」和「要不要接管音频管线」是两件独立的事：同一部片可以 `audioPlan().native === true`（不用接管）却仍然必须给入口。手动切轨按编码分流：`isDeadCodec` 为假就 `-c copy` 抽进 mka（转 AAC 会被 `-ac 2` 把 5.1 压成立体声，用户只是换个语言听，不该顺手降质），为真才转 AAC。`ensureAudioTrack` 里读 `probeTracks[audioIdx].codec` **必须先判空**：探测失败/换片途中它是 null，而在 `fs_stat` 的异步回调里抛 ReferenceError 会被静默吞掉，表现成"点了没反应、胶囊卡在某个百分比"。
 
@@ -497,7 +497,7 @@ $env:SPARSE_TEST_SRC='<mkv>'; $env:SPARSE_TEST_TRACK='9'; $env:SPARSE_TEST_ASS='
 
 **切集不弹信息提示**（2026-12-13 用户确认）：自动配对弹幕、没配到同名弹幕、自动换集、扫目录这四种**不再弹 toast** —— 每切一集弹一条只是遮挡画面，条数 / 片名 / 集数在右上角芯片、底部信息栏、播放列表侧栏里一直可见。**别把它们加回来**。错误类（失败 / 没声音 / 找不到文件）照旧弹。
 
-**提示挂在播放器左上角**：`#toastStack` 放在 `#stage` 里用绝对定位（`left:16px; top:16px`），不压画面正中。改回 `position: fixed` 居中等于把提示重新盖在画面上。
+**提示挂在播放器左上角**：`#toastStack` 放在 `#stage` 里用绝对定位（`left:16px; top:16px`），不压画面正中。改回 `position: fixed` 居中等于把提示重新盖在画面上。同理 `#pillStack` 也放在 `#stage` 里（`right:16px; bottom:72px`，控制栏上方），**不要改回 `position: fixed`** —— 那样会压在窗口右下角的「弹幕屏蔽」按钮上。
 
 **设置项改默认值**：`localStorage` 里已经存过的旧值会盖住新默认。凡是改默认值，必须同时升 `SETTINGS_VER` / `CONFIG_VER` / `DENSITY_VER` / `SUB_STYLE_VER` 并让旧存档（无版本号）回落到新默认，否则老用户看不到变化。**换了档位集合时，光升版本号还不够**：旧值可能落在新 `<option>` 列表之外，`sel.value = String(旧值)` 会把下拉框置成无选中（面板空白）而样式仍在生效 —— 必须在 `loadSubStyle` 里做显式档位映射（`SUB_SIZE_V1_MAP`，字幕字号 v1→v2 就是这么迁的）。循环方式进存档时同理：`SETTINGS_VER` 升到 5，v4 存档没有 `loop` 字段就落到新默认（列表循环），其余三项照旧保留。
 
