@@ -43,12 +43,16 @@ const ID_NAME: u32 = 0x536E;
 const ID_CLUSTER: u32 = 0x1F43_B675;
 const ID_CUES: u32 = 0x1C53_BB6B;
 
-/// 单层 EBML 元素扫描预算（顶层 / Segment 内各一份）。
+/// 单层 EBML 元素扫描预算（顶层一份；Segment 内一份，Tracks / Info 的子元素也计入）。
 ///
 /// 正常 MKV 的顶层只有 EBML 头 + 一个 Segment（偶尔几个 Void）；Segment 里在第一个
 /// Cluster/Cues 之前也只有 SeekHead / Info / Tracks / Void 这几个。4096 远大于正常
 /// 文件所需，预算用完还没走到数据段，只可能是结构异常（或伪造了 EBML magic 的其它
 /// 文件）—— 这时继续逐元素扫到 EOF 会把 shared 的 blocking 线程占住几分钟。
+///
+/// Tracks / Info 的子元素必须吃同一份预算：每条 TrackEntry 都会往 `Vec<MkvTrack>` 里
+/// 塞一个完整条目（约 100 字节起），而一个空 TrackEntry 在文件里只有 2 字节（ID +
+/// 尺寸 0），轨道数不设上限时伪造一个 Tracks 段就能把内存放大几十倍撑爆。
 const MAX_SCAN_ELEMENTS: usize = 4096;
 
 /// 入口：先快拒非 EBML 文件，再定位 Segment → 找 Tracks → 解析全部 TrackEntry。
@@ -163,10 +167,10 @@ fn scan_segment(r: &mut BufReader<File>) -> Result<MkvProbe, String> {
         budget -= 1;
         match next_element(r).map_err(|e| e.to_string())? {
             None => break,
-            Some((ID_TRACKS, size, unk)) => parse_tracks_into(r, size, unk, &mut tracks)?,
+            Some((ID_TRACKS, size, unk)) => parse_tracks_into(r, size, unk, &mut tracks, &mut budget)?,
             Some((ID_INFO, size, unk)) => {
                 if duration_us.is_none() {
-                    duration_us = parse_info_duration(r, size, unk)?;
+                    duration_us = parse_info_duration(r, size, unk, &mut budget)?;
                 } else {
                     skip(r, size, unk)?;
                 }
@@ -183,7 +187,12 @@ fn scan_segment(r: &mut BufReader<File>) -> Result<MkvProbe, String> {
 }
 
 /// 解析 Info 段里的 TimestampScale(0x2AD7B1) + Duration(0x4489)，换算成微秒。
-fn parse_info_duration(r: &mut BufReader<File>, size: u64, unknown: bool) -> Result<Option<u64>, String> {
+fn parse_info_duration(
+    r: &mut BufReader<File>,
+    size: u64,
+    unknown: bool,
+    budget: &mut usize,
+) -> Result<Option<u64>, String> {
     if unknown {
         return Ok(None);
     }
@@ -192,6 +201,10 @@ fn parse_info_duration(r: &mut BufReader<File>, size: u64, unknown: bool) -> Res
     let mut scale: u64 = 1_000_000; // 规范缺省 1ms
     let mut value: Option<f64> = None;
     while r.stream_position().map_err(|e| e.to_string())? < end {
+        if *budget == 0 {
+            return Err("MKV Info 段内元素过多，文件结构异常".into());
+        }
+        *budget -= 1;
         match next_element(r).map_err(|e| e.to_string())? {
             None => break,
             Some((ID_TIMESTAMP_SCALE, size, false)) => scale = read_uint(r, size)?,
@@ -212,13 +225,24 @@ fn read_float_or_uint(r: &mut BufReader<File>, size: u64) -> Result<f64, String>
     }
 }
 
-fn parse_tracks_into(r: &mut BufReader<File>, size: u64, unknown: bool, tracks: &mut Vec<MkvTrack>) -> Result<(), String> {
+fn parse_tracks_into(
+    r: &mut BufReader<File>,
+    size: u64,
+    unknown: bool,
+    tracks: &mut Vec<MkvTrack>,
+    budget: &mut usize,
+) -> Result<(), String> {
     if unknown {
         return Err("Tracks 段为未知尺寸（流式写法），放弃探测".into());
     }
     let start = r.stream_position().map_err(|e| e.to_string())?;
     let end = start.saturating_add(size);
     while r.stream_position().map_err(|e| e.to_string())? < end {
+        // 预算见 MAX_SCAN_ELEMENTS：轨道数被它硬顶住，伪造的 Tracks 段撑不爆内存。
+        if *budget == 0 {
+            return Err("MKV Tracks 段内元素过多，文件结构异常".into());
+        }
+        *budget -= 1;
         match next_element(r).map_err(|e| e.to_string())? {
             None => break,
             Some((ID_TRACK_ENTRY, size, false)) => {
@@ -425,6 +449,20 @@ mod tests {
         // 用 err() 而不是 unwrap_err()：MkvProbe 没有 derive Debug，unwrap_err 要 T: Debug。
         let err = probe(&path).err().expect("应命中扫描预算而不是成功返回");
         assert!(err.contains("结构异常"), "应命中扫描预算而不是走到 EOF：{err}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Tracks 段内预算：伪造一个塞满空 TrackEntry 的 Tracks 段。空 TrackEntry 在文件里
+    /// 只有 2 字节，却能产出一条完整轨道，轨道数必须被预算拦住而不是照单全收。
+    #[test]
+    fn rejects_tracks_scan_budget_exhaustion() {
+        let tracks: Vec<u8> = (0..(MAX_SCAN_ELEMENTS + 1)).flat_map(|_| el(ID_TRACK_ENTRY, &[])).collect();
+        let segment = el(ID_TRACKS, &tracks);
+        let bytes = [el(ID_EBML, &[0x42, 0x86, 0x81, 0x01]), el(ID_SEGMENT, &segment)].concat();
+
+        let path = write_sample("test-tracks-budget.mkv", &bytes);
+        let err = probe(&path).err().expect("应命中扫描预算而不是成功返回");
+        assert!(err.contains("结构异常"), "应命中扫描预算而不是照单全收：{err}");
         std::fs::remove_file(&path).ok();
     }
 

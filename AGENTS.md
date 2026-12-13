@@ -59,8 +59,8 @@ where F: FnOnce() -> T + Send + 'static, T: Send + 'static
 | `pair_danmaku(video_path)` | `Option<DanmakuPayload>` | 同名 `.xml` / `.json` 配对，**xml 优先、忽略大小写** |
 | `read_text(path)` / `read_bytes(path)` | `Result<String, String>` | 整读，走 `read_capped`（64 MB 上限） |
 | `probe_mkv_tracks(path)` | `Result<MkvProbe, String>` | 转 `mkv_probe::probe` |
-| `sidecar_cache_files(video_path)` | `Vec<String>` | 列同目录已有的 `(音轨N).mka` / `(字幕N).srt` |
-| `reveal_path(path)` | `Result<(), String>` | 资源管理器定位文件 |
+| `sidecar_cache_files(video_path)` | `Vec<String>` | 列同目录已有的 `(音轨N).mka` / `(字幕N).srt`（2026-12-13 起前端已无调用方） |
+| `reveal_path(path)` | `Result<(), String>` | 资源管理器定位文件（2026-12-13 起前端已无调用方） |
 | `app_version()` | `String` | 读 `CARGO_PKG_VERSION` |
 
 - `VIDEO_EXTS` / `is_video()` / `base_name()` 是**唯一一份**扩展名与基名规则，目录扫描、打开对话框、文件关联三处共用。
@@ -86,7 +86,7 @@ probe(path) -> Result<MkvProbe, String>
 - **`number` 是 Matroska TrackNumber，不是 0 基索引**。Cues 索引和 PGS 渲染都按它定位；前端拿到的「第几条轨」是另一个概念，两者不能混用。
 - `duration_us` 来自 `Info/Duration × TimestampScale`，转码进度条用；读不到就是 `None`，调用方必须容忍。
 - 只读文件头：Tracks 在 Cluster 之前，大文件也是毫秒级。
-- **入口先校验 EBML magic**（`1A 45 DF A3`）：以前一个几 GB 的假 `.mkv` 会逐元素扫到 EOF，秒到分钟级占死一个共享 blocking 线程。顶层与 `scan_segment` 内层各有一道 `MAX_SCAN_ELEMENTS = 4096` 预算。
+- **入口先校验 EBML magic**（`1A 45 DF A3`）：以前一个几 GB 的假 `.mkv` 会逐元素扫到 EOF，秒到分钟级占死一个共享 blocking 线程。顶层与 `scan_segment` 各有一道 `MAX_SCAN_ELEMENTS = 4096` 预算，**`Tracks` / `Info` 的子元素也吃段内那一份**（2026-12-13 安全审计）：空 `TrackEntry` 在文件里只有 2 字节却能产出一条完整 `MkvTrack`，轨道数不设上限时伪造一个 Tracks 段就能把内存放大几十倍，预算把轨道数硬顶在 4096 以内。
 - `TrackNumber` 用 `u32::try_from` 转换，超范围**只丢该轨**（`eprintln!` 记录），不整文件 Err —— 截断成 1 会和真正的 1 号轨撞号，而 Cues / PGS 都按 number 定位，撞号必然抽错轨。
 
 ### 3.4 `mkv_sub.rs` — 内嵌文本字幕稀疏抽取
@@ -110,6 +110,8 @@ pub fn strip_markup(srt: &str) -> String      // 被 subtitle_text 复用
 **失败语义是整轨 fail-closed**：任何一条 cue 解析不出（缺 `CueRelativePosition`、block 带 lacing、cluster 头异常、时间戳溢出、ASS 行格式不对）→ 返回 `Err("稀疏解析失败 n/m 条，整轨拒绝")`，调用方回退 ffmpeg 顺序抽。
 
 **`read_cues` 也在这条防线上**：目标轨的 `CueTrackPositions` 缺 `CueClusterPosition`、或缺 `CueTrack`（Matroska 必需元素）= 文件损坏，直接 `Err`。**不要退回「`if let Some(c) = cluster`，没有就静默跳过」** —— 那样丢掉的 cue 既不计入 `dropped` 分子也不计入 `cues.len()` 分母，最终产出一份缺行却看起来正常的 SRT，而这条链路没有任何自动修复途径（2026-11-18 评审抓到的 P0 破口，`synthetic_mkv_missing_cluster_position_is_fail_closed` 钉住）。`CueTrack` 存在但**不是**目标轨的必须继续正常跳过 —— 那是别的轨，不是缺陷。
+
+**产出口径同样有硬上限**（2026-12-13 安全审计）：累计字幕文本 `MAX_SUB_TEXT_BYTES = MAX_READ_BYTES`（64 MB）+ 条数 `MAX_SUB_ENTRIES = 100_000`，超限整轨 `Err` 回退 ffmpeg。Cues 只记位置、不管内容：大量 cue 可以指向同一个 block，而每条 cue 都会把那个 block 的文本再复制一份 —— 几 MB 的 Cues 表就能放大成几个 GB 的字幕文本把进程撑爆。**不要因为「正常片用不到上限」就删掉它**。
 
 单测里有一条**不依赖任何片源**的端到端：内存里拼真 EBML（EBML 头 + Segment{Info + SeekHead + Cues + Cluster}）写临时文件，真跑全链路并逐字节比对 SRT / ASS 输出。
 
@@ -352,7 +354,7 @@ probeTracks (probe_mkv_tracks 产出，可能 null)
 ### 3.17 断点续播 / 设置 / 进度胶囊 / 命令行打开
 
 - **断点续播**：`bplayer_resume` 存 `{ path, position, duration, updatedAt }` 数组。播放中每 5 秒节流写一次，`ended` 时删除该条，读取时丢弃 30 天前的记录。点开有记录的视频先问「继续 / 从头」。
-- **设置页**：`bplayer_settings`（`autoAudio` / `autoSubtitle` / `fit` / `loop` / 常亮 / 自启动），改动即存，带 `SETTINGS_VER`（当前 5）并在读取时对字段做白名单回落。v4 存档没有 `loop`，按新默认（列表循环）走一次，其余三项照旧保留。
+- **设置页**：`bplayer_settings`（`autoAudio` / `autoSubtitle` / `fit` / `loop` / 常亮 / 自启动），改动即存，带 `SETTINGS_VER`（当前 5）并在读取时对字段做白名单回落。v4 存档没有 `loop`，按新默认（列表循环）走一次，其余三项照旧保留。UI 只剩三个勾选项 + 版本号：2026-12-13 删掉了全部 `settings-desc` 说明、两条 `settings-path`（产物路径 + 「打开位置 / 打开视频目录」按钮）和底部 `settings-foot`，连带 `fillSidecarPath` / `openSidecarPath` 一起删掉 —— **不要加回来**，用户明确说这些说明是多余的。
 - **字幕面板**：`bplayer_subtitle_style`（字号 / 颜色 / 描边 / 位置 / 延时），**只有点「保存」才写**，预览即时生效但不落盘、不跨片。
 - **进度胶囊**：底部浮层，显示 `音轨转换 xx%` / `字幕抽取中`；`syncPill()` 按 `audioJob` / `subJob` 两组状态渲染，点它 = `transcode_cancel_all()`。
 - **命令行 / 文件关联**：启动后 `invoke('take_open_file')` 取首次参数；运行中监听 `bplayer://open-file` 事件换片。
@@ -379,6 +381,8 @@ function nextEpisodeIndex(mode, cur, len, rnd)   // 纯函数，可离线单测
 npm run build -- --no-bundle        # 只编 exe，不出安装包（迭代时用这个）
 npm run build                       # 出 NSIS 安装包，落在 src-tauri/target/release/bundle/nsis/
 ```
+
+**改完代码必须自己构建出 release 产物，不能只跑测试就交付**：用户测的是 `src-tauri/target/release/danmuku-video-player.exe`，而 `cargo test --lib` / `cargo check` 只验证 debug 下的逻辑，**不会更新 release 目录里那个 exe**。不构建就交付 = 用户跑的还是旧包，表现为「改了没反应」，用户只能回来问「编译了么」。所以：改完 Rust 或前端 → 跑 `npm run build -- --no-bundle`（出安装包才用完整 `npm run build`）→ 用 `Get-Item src-tauri\target\release\danmuku-video-player.exe` 确认它的 `LastWriteTime` 晚于最后一次源码改动，再告诉用户可以测。
 
 **验证界面改动必须把程序真跑起来看截图**，别只断言 DOM 状态。
 
@@ -450,7 +454,7 @@ $env:SPARSE_TEST_SRC='<mkv>'; $env:SPARSE_TEST_TRACK='9'; $env:SPARSE_TEST_ASS='
 - `connect-src` 必须允许 `blob:`。Artplayer 挂字幕是 `fetch(blobUrl)` 读文本的，少这一条字幕会**静默**挂不上（菜单显示已挂载、画面没字）。
 其余指令保持收紧（`script-src 'self'` 靠 Tauri 的 hash、`object-src 'none'`、`base-uri`、`frame-ancestors`）。改完用 `H:\tmp\bplayer-audit\verify-csp.mjs` 跑一遍，要求 violation = 0。
 
-**读文件一律走 `read_capped`**：`MAX_READ_BYTES = 64 MB`，`read_text` / `read_bytes` / `pair_danmaku` / `subtitle_text::to_srt` / ffmpeg 字幕 stdout 全走它。新增任何"整读进内存"的路径也必须走——一个几 GB 的损坏 .xml/.ass 能把进程 OOM 掉（不是报错，是进程直接消失）。弹幕路径超限按「没有弹幕」静默处理，文本/字幕路径返回 Err 给 toast。
+**读文件一律走 `read_capped`**：`MAX_READ_BYTES = 64 MB`，`read_text` / `read_bytes` / `pair_danmaku` / `subtitle_text::to_srt` 全走它；ffmpeg 字幕 stdout 两条路径（`spawn_text_job` 与 `subtitle_to_srt_with_ffmpeg`）用 `take(MAX_READ_BYTES + 1)` 有界读 —— 后者在 2026-12-13 之前用 `Command::output()` 无上限收 stdout，是最后一个缺口。新增任何"整读进内存"的路径也必须走——一个几 GB 的损坏 .xml/.ass 能把进程 OOM 掉（不是报错，是进程直接消失）。弹幕路径超限按「没有弹幕」静默处理，文本/字幕路径返回 Err 给 toast。
 
 **单实例 + 命令行打开**：用官方 `tauri-plugin-single-instance`（2.5.x），**必须注册成第一个 plugin**（`run()` 里 `.plugin(...)` 写在最前），第二个实例才会在 webview 创建前被拦下，不会先闪窗口、也不会抢 WebView2 用户数据目录。**不要退回手写命名互斥量**：手写版只能 `exit(0)`，用户双击另一个视频等于什么都没发生；插件会用 `WM_COPYDATA` 把第二个进程的 argv 转发给第一个实例。参数解析在 `open_file.rs::video_from_args`（只认 `VIDEO_EXTS` 里且**文件真实存在**的参数，跳过 `-`/`--` 开关）。两个入口：首次启动后端 `setup` 存 state、前端 `invoke('take_open_file')` 取（那时 webview 还没加载完，emit 必丢）；第二实例走 `stash` + emit `bplayer://open-file` 事件。Windows 没有 macOS 的 `RunEvent::Opened`，只能读 argv。`bundle.fileAssociations` 注册了 11 个视频扩展名。两个实例同时对同一片转码会让两份 ffmpeg 写同一个 `.tmp.mka`，这是单实例唯一的存在理由。
 

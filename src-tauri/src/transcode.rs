@@ -694,12 +694,26 @@ fn subtitle_to_srt_with_ffmpeg(src: &Path) -> Result<String, String> {
         "pipe:1",
     ]);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let out = cmd.output().map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr);
-        return Err(last_err_line(&msg));
+    let mut child = cmd.spawn().map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    // 两个管道都得有人读：只读 stdout 时 stderr 写满会把 ffmpeg 卡死。
+    let err_thread = std::thread::spawn(move || drain_stderr(stderr));
+    let mut raw = Vec::new();
+    use std::io::Read as _;
+    // 与 spawn_text_job 同样的上限：输出量不受输入文件大小约束，无上限地读会把内存吃穿。
+    // 多读 1 字节用来判断"到底超没超"；超限时管道随之关闭，ffmpeg 写失败自己会退出。
+    let _ = BufReader::new(stdout).take(crate::MAX_READ_BYTES + 1).read_to_end(&mut raw);
+    let oversize = raw.len() as u64 > crate::MAX_READ_BYTES;
+    let status = child.wait().map_err(|e| format!("等待 ffmpeg 退出失败: {e}"))?;
+    let err_tail = err_thread.join().unwrap_or_default();
+    if oversize {
+        return Err(format!("字幕文本超过 {} MB 上限，已放弃", crate::MAX_READ_BYTES / (1024 * 1024)));
     }
-    let srt = crate::mkv_sub::strip_markup(&String::from_utf8_lossy(&out.stdout));
+    if !status.success() {
+        return Err(last_err_line(&err_tail));
+    }
+    let srt = crate::mkv_sub::strip_markup(&String::from_utf8_lossy(&raw));
     if srt.trim().is_empty() {
         return Err("没有可显示的内容".into());
     }
@@ -741,7 +755,11 @@ fn extract_subtitle_text_impl(
 
     for sub in subs {
         match crate::mkv_sub::sparse_extract_srt(&src, sub.track, sub.ass) {
-            Ok(srt) if !srt.trim().is_empty() => ready.push(SubText { index: sub.index, text: srt }),
+            // 稀疏抽取自身有上限（见 mkv_sub::MAX_SUB_TEXT_BYTES），这里再卡一道：
+            // 超限的文本原样塞给 webview 没有意义，交给 ffmpeg 那条同样有上限的路径。
+            Ok(srt) if !srt.trim().is_empty() && srt.len() as u64 <= crate::MAX_READ_BYTES => {
+                ready.push(SubText { index: sub.index, text: srt })
+            }
             _ => pending.push(sub),
         }
     }

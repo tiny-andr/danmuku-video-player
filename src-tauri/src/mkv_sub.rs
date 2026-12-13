@@ -35,6 +35,18 @@ const ID_TIMESTAMP_SCALE: u64 = 0x2AD7_B1;
 /// Cues 表超过这个大小就不解析了，宁可整片回退 ffmpeg 也不产出半份字幕
 const MAX_CUES_BYTES: usize = 64 * 1024 * 1024;
 
+/// 稀疏抽取产出的字幕文本总量上限，与 ffmpeg 回退路径的读取上限对齐。
+///
+/// Cues 只记位置、不管内容：大量 cue 可以指向同一个 block，而每条 cue 都会把那个
+/// block 的文本（最多 8 KB）再复制一份进结果 —— 一个几 MB 的 Cues 表就能放大成几个
+/// GB 的字幕文本，把小文件变成内存炸弹。超限整轨 Err 回退 ffmpeg（那条路径同样有
+/// 上限）。
+const MAX_SUB_TEXT_BYTES: u64 = crate::MAX_READ_BYTES;
+
+/// 字幕条数上限。真片几千条；坏文件能靠重复的 cue 指针堆出百万条，每条还要 seek +
+/// 读一次块，光耗时就能把 blocking 线程占住。
+const MAX_SUB_ENTRIES: usize = 100_000;
+
 const CUE_BYTES: &[u8] = &[0x1C, 0x53, 0xBB, 0x6B];
 
 /// EBML 变长整数。`keep` 为真时保留长度标记位（用于元素 ID）。
@@ -391,6 +403,7 @@ pub fn sparse_extract_srt(path: &Path, track_number: u32, is_ass: bool) -> Resul
     let mut head = vec![0u8; 96];
     let mut entries: Vec<SubEntry> = Vec::new();
     let mut dropped = 0usize;
+    let mut text_bytes: u64 = 0;
 
     for cue in &cues {
         // 下面这些加法的两个操作数都是文件里读出来的 u64，溢出在 debug 下会 panic、
@@ -482,6 +495,17 @@ pub fn sparse_extract_srt(path: &Path, track_number: u32, is_ass: bool) -> Resul
         let text = lines.join("\n");
         if text.trim().is_empty() {
             continue; // 空字幕块是合法的，不算失败
+        }
+        // 上限见 MAX_SUB_TEXT_BYTES / MAX_SUB_ENTRIES：超限整轨 Err，回退 ffmpeg。
+        text_bytes += text.len() as u64;
+        if text_bytes > MAX_SUB_TEXT_BYTES {
+            return Err(format!(
+                "稀疏抽取的字幕文本超过 {} MB 上限，回退整片抽取",
+                MAX_SUB_TEXT_BYTES / 1024 / 1024
+            ));
+        }
+        if entries.len() >= MAX_SUB_ENTRIES {
+            return Err(format!("字幕条数超过 {MAX_SUB_ENTRIES} 上限，回退整片抽取"));
         }
         entries.push(SubEntry {
             start_ms,
