@@ -1198,6 +1198,10 @@
     if (v) {
       v.addEventListener('loadedmetadata', updateVideoInfo);
       v.addEventListener('durationchange', updateVideoInfo);
+      // 烧录黑边检测：首帧就绪 / 跳转后立刻采一次，播放中每秒最多一次
+      v.addEventListener('loadeddata', sampleContentBounds);
+      v.addEventListener('seeked', sampleContentBounds);
+      v.addEventListener('timeupdate', sampleContentBoundsThrottled);
       v.addEventListener('timeupdate', function () {
         danmakuTickAt = Number(v.currentTime) || 0;   // 给 seeking 判「是不是真跳了」用
       });
@@ -1226,6 +1230,7 @@
     danmakuSeekAt = -1;
     danmakuSeekTs = 0;
     danmakuTickAt = 0;
+    resetContentBounds(); // 上一片检测到的烧录黑边不能带到新片
     currentVideoName = name;
     // 停止播放时会把整个播放器藏起来（回到空态占位页）；再次开片要复原。
     // 用 display 而不是靠 z-index 盖：Artplayer 的 .art-bottom 是 z-index:60，
@@ -1666,8 +1671,9 @@
   // 字幕排布的纯函数。几何算错的表现是"字幕偏了上百像素"，只有数值断言能验证，
   // 所以坐标系统一写清楚：原点在**播放器容器**左上角（.art-subtitle 是 absolute，
   // 包含块就是 .art-video-player），bottom 是 CSS bottom（元素底边距容器底边的距离）。
-  // box 传 videoPictureBox() 的结果（真正有像素的画面框），不能用容器尺寸 ——
-  // 上下有黑边时按容器算，字幕会整体坐到黑边上。
+  // box 传 videoPictureBox() 的结果（真正有像素的画面框），烧录黑边的片子再经
+  // contentPictureBox() 收窄到真实画面；不能用容器尺寸 —— 上下有黑边时按容器算，
+  // 字幕会整体坐到黑边上。
   var SUB_BOTTOM_RATIO = 0.05; // 字幕底边离画面底边 = 可见画面高的 5%（2026-12-13 从固定 12px 改成比例）
   function subtitleLayout(hostW, hostH, box) {
     var W = Number(hostW) || 0;
@@ -1913,6 +1919,83 @@
     layoutSubtitle();
   }
 
+  // ---- 烧录黑边的内容边界检测 ----
+  // 2.39:1 压成 1080p 的片子，黑边是烧在帧里的，videoPictureBox() 量不出来（它只认容器
+  // 里的画面框），按整帧取 5% 字幕就会落进黑边里。这里把当前帧缩到一张小画布上，从
+  // 顶/底往中间数连续的全黑行，得到真实内容在画面框里的上下边界（比例 0..1）。
+  // 黑边是烧死的、整片不变，所以只做单调更新（内容区只变大）：暗场镜头把黑边看得更厚
+  // 只会让结果更保守，不会把字幕往下拽；等亮一点的帧出现再把内容区撑开，位置带
+  // bottom 过渡不突兀。整帧全黑 / 画布被污染（读不到像素）时不更新，退回按整帧算。
+  var contentBounds = { top: 0, bottom: 1, sampled: false }; // 内容顶边 / 底边占画面框高度的比例
+  var contentCanvas = null;
+  var contentSampleAt = 0;
+  var contentReadBlocked = false;
+  var CONTENT_SAMPLE_SIZE = 96; // 缩略图边长，行分辨率约 1%
+  var CONTENT_ROW_LUMA = 30;    // 一行里最亮的通道值超过它才算有内容（烧录黑边是纯黑）
+  function resetContentBounds() {
+    contentBounds.top = 0;
+    contentBounds.bottom = 1;
+    contentBounds.sampled = false;
+    contentSampleAt = 0;
+  }
+  function sampleContentBounds() {
+    if (contentReadBlocked || !art || !art.video) return;
+    var v = art.video;
+    if (!v.videoWidth || !v.videoHeight || v.readyState < 2) return; // 还没有解码出帧
+    try {
+      if (!contentCanvas) {
+        contentCanvas = document.createElement('canvas');
+        contentCanvas.width = CONTENT_SAMPLE_SIZE;
+        contentCanvas.height = CONTENT_SAMPLE_SIZE;
+      }
+      var ctx = contentCanvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(v, 0, 0, CONTENT_SAMPLE_SIZE, CONTENT_SAMPLE_SIZE);
+      var px = ctx.getImageData(0, 0, CONTENT_SAMPLE_SIZE, CONTENT_SAMPLE_SIZE).data;
+      var rows = CONTENT_SAMPLE_SIZE, cols = CONTENT_SAMPLE_SIZE;
+      var rowHasContent = function (y) {
+        var base = y * cols * 4;
+        for (var x = 0; x < cols; x++) {
+          var i = base + x * 4;
+          if (px[i] > CONTENT_ROW_LUMA || px[i + 1] > CONTENT_ROW_LUMA || px[i + 2] > CONTENT_ROW_LUMA) return true;
+        }
+        return false;
+      };
+      var top = 0;
+      while (top < rows && !rowHasContent(top)) top++;
+      var bottom = rows;
+      while (bottom > top && !rowHasContent(bottom - 1)) bottom--;
+      if (top >= bottom) return; // 整帧全黑：这一帧不提供信息，保持原值
+      var topFrac = top / rows;
+      var bottomFrac = bottom / rows;
+      if (contentBounds.sampled && topFrac >= contentBounds.top && bottomFrac <= contentBounds.bottom) return; // 没有更薄的黑边
+      // 第一次采到有效帧直接采用；之后只允许内容区变大（黑边变薄）
+      if (!contentBounds.sampled || topFrac < contentBounds.top) contentBounds.top = topFrac;
+      if (!contentBounds.sampled || bottomFrac > contentBounds.bottom) contentBounds.bottom = bottomFrac;
+      contentBounds.sampled = true;
+      layoutSubtitle(); // 黑边量变了：字幕位置跟着重排
+    } catch (e) {
+      // 画布被污染（视频跨域且没有 CORS 授权）时读不到像素：放弃检测，按整帧算。
+      contentReadBlocked = true;
+    }
+  }
+  // 播放中每秒最多采一次：采样本身很轻（96×96 缩略图），没必要每个 timeupdate 都画一遍
+  function sampleContentBoundsThrottled() {
+    var now = Date.now();
+    if (now - contentSampleAt < 1000) return;
+    contentSampleAt = now;
+    sampleContentBounds();
+  }
+  // 按检测到的内容边界把画面框收窄到真实画面；还没采到有效帧时原样返回
+  function contentPictureBox(box) {
+    if (!contentBounds.sampled) return box;
+    return {
+      x: box.x,
+      y: box.y + box.h * contentBounds.top,
+      w: box.w,
+      h: box.h * (contentBounds.bottom - contentBounds.top),
+    };
+  }
+
   // 位置：竖向只能靠 CSS 变量。vendor 里 .art-video-player.art-lock .art-subtitle 的
   // bottom 带 !important（inline 盖不住），而 .art-control-show 又在这个变量上叠加控制栏
   // 高度 —— 那是 Artplayer 自带的"字幕别被控制栏压住"行为，保留（暂停时控制栏常显，
@@ -1925,10 +2008,11 @@
     if (!host || !v || !el) return;
     var hostW = host.clientWidth;
     var hostH = host.clientHeight;
-    // 必须按「实际可见画面」算：有黑边时容器比画面大一圈，按容器算字幕会坐到黑边上
+    // 必须按「实际可见画面」算：有黑边时容器比画面大一圈，按容器算字幕会坐到黑边上；
+    // 烧录黑边（帧里自带的）画面框量不出来，再按 contentPictureBox() 收窄到真实内容
     var box = videoPictureBox(hostW, hostH, v.videoWidth, v.videoHeight, appSettings.fit);
     if (!box) return;
-    var lay = subtitleLayout(hostW, hostH, box);
+    var lay = subtitleLayout(hostW, hostH, contentPictureBox(box));
     if (!lay) return;
     setSubtitleVar('--art-subtitle-bottom', lay.bottom + 'px');
     art.subtitle.style({ left: lay.left + 'px', width: lay.width + 'px', maxHeight: lay.maxHeight + 'px' });
