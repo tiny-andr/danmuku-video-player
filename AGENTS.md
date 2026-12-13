@@ -282,7 +282,7 @@ var subJob       = { video: '', index: -1, item: null };  // 内嵌字幕任务�
 
 - 视频走 Tauri 官方 **asset 协议**（`http://asset.localhost/<编码后路径>`），原生支持 Range，不经过自定义命令。`art.video.crossOrigin = 'anonymous'` 必须在**第一次设 `src` 之前**（WebAudio 要抓音轨做隔离）。
 - 打开单个文件：`pick_video` → `fs_stat`（判 `file` / `dir` / `missing`）→ `probe_mkv_tracks`（MKV 才有轨道表，其他容器返回 Err）→ `pair_danmaku` → `scan_subtitles` → 装配播放器 → 自动挂弹幕/字幕。
-- 打开文件夹：`scan_folder` 产出剧集列表（`Episode { path, name, hasDanmaku }`），按自然序排列，双击切集走的是**同源换集**路径（不重建播放器）。
+- 打开文件夹：`scan_folder` 产出剧集列表（`Episode { path, name, hasDanmaku }`），按自然序排列；**扫完立刻从第一集开播**（`openFolderAndPlay` → `folderStartIndex(episodes)`：有剧集返回 0，空目录/坏数据返回 -1 只弹列表不播），右侧列表照旧自动滑出。点列表某项 / 自动下一集走**同源换集**路径（不重建播放器）。注意 `desktopLoadVideo` 里为「单开一个视频顺带扫目录」走的 `epIndex == null` 分支只填列表、**不**触发自动开播，否则开单文件会乱跳。
 - 拖放：拖入视频 = 打开；拖入字幕 = 登记进字幕菜单并立即挂载（`addDroppedSubtitle`）；拖入弹幕 XML = 登记并应用。
 - 换片必须先 `transcode_cancel_all()` + 清 `audioJob` / `subJob`，否则上一片的 worker 会把产物认领到新片上。
 
@@ -402,6 +402,7 @@ npm run test:audio                   # 前端选轨决策单测（从 index.html
 npm run test:danmaku                 # 同屏重复弹幕去重的单测（同样抠真函数跑）
 npm run test:seek                    # 跳播补场的判据 + 插件几何（seekTo / refit / roll / liveFrac）
 npm run test:loop                    # 循环方式决策（nextEpisodeIndex：三档去向 + 非法输入）
+npm run test:folder                  # 打开文件夹后自动开播决策（folderStartIndex：有剧集→0，空/坏数据→-1）
 ```
 
 `cargo test --lib` 里有两条**不需要任何片源**的端到端测试，改 `mkv_sub` / `pgs_render` 时必须靠它们兜底（以前这两条链路只能在真机上用环境变量喂片才跑得到）：

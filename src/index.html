@@ -609,6 +609,14 @@
     return (cur + 1) % len;                     // 列表循环：末集回到第一集
   }
 
+  /* 打开文件夹后立刻自动播哪一集（纯函数，不碰 DOM / 不读全局状态，能离线单测）。
+   * 有剧集就返回 0 —— 从第一集开始，和「点列表第一项」完全一致；
+   * 空目录 / 扫描失败返回 -1，调用方只显示空列表、不进播放态。
+   * 续播「继续 / 从头」提示由 desktopLoadVideo 内部照常处理，这里只决定进不进播放态。 */
+  function folderStartIndex(episodes) {
+    return episodes && episodes.length ? 0 : -1;
+  }
+
   function loadAppSettings() {
     try {
       var c = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {};
@@ -2144,6 +2152,17 @@
       $('plTitle').textContent = '📂 ' + scan.label;
       renderPlaylist();
       if (open) $('playlist').classList.add('open');
+      return scan;
+    }
+
+    // 打开文件夹后立刻进播放态：先扫出剧集列表（右侧照旧滑出），再从第一集开始播。
+    // 空目录只显示列表、不进播放；扫描被更新的操作取代（loadPlaylist 返回 null）时整段作废。
+    async function openFolderAndPlay(dir) {
+      var scan = await loadPlaylist(dir, true);
+      if (!scan) return null;
+      var start = folderStartIndex(scan.episodes);
+      if (start < 0) return scan;
+      await desktopLoadVideo(scan.episodes[start].path, null, start);
       return scan;
     }
 
@@ -3747,6 +3766,8 @@
     }
     window.__BplayerDesktop = {
       loadVideo: desktopLoadVideo,
+      // 打开文件夹调试入口：DevTools 里 `__BplayerDesktop.openFolder('D:/剧集')` 走完整流程（扫列表 + 从第一集开播）
+      openFolder: openFolderAndPlay,
       // 拖入字幕的入口（拖放回调与外部调试共用）
       addSubtitle: addDroppedSubtitle,
       // 位图字幕调试入口：DevTools 里 `__BplayerDesktop.pgs` 可直接看索引/命中/缓存状态
@@ -3778,7 +3799,7 @@
       try { d = await invoke('pick_folder'); } catch (e) { toast('选择文件夹失败：' + clipName(String(e), 40), 7000); return; }
       if (!d) return;
       try {
-        await loadPlaylist(d, true);   // 不弹「已加载播放列表」：集数在播放列表侧栏里一直可见
+        await openFolderAndPlay(d);   // 扫完立刻从第一集开播；不弹「已加载播放列表」，集数在侧栏一直可见
       } catch (e) {
         // scan_folder 失败（权限不足 / 网络盘断连 / 路径过长）以前会静默变成 unhandled rejection
         toast('读取文件夹失败：' + clipName(String(e), 40), 8000);
@@ -3936,7 +3957,16 @@
       var st = await invoke('fs_stat', { path: paths[0] });
       if (drop !== dropSeq || dropVideoSeq !== videoLoadSeq) return; // 已有更新的操作，本次作废
       if (st.kind === 'dir') {
-        await loadPlaylist(paths[0], true);
+        var scan = await loadPlaylist(paths[0], true);
+        // 扫完立刻从第一集开播（右侧列表照旧滑出）。拖放期间又拖了别的，本次整段作废。
+        if (scan && drop === dropSeq && dropVideoSeq === videoLoadSeq) {
+          var start = folderStartIndex(scan.episodes);
+          if (start >= 0) {
+            Promise.resolve(desktopLoadVideo(scan.episodes[start].path, null, start)).catch(function (e) {
+              toast('打开文件夹失败：' + clipName(String(e), 40), 7000);
+            });
+          }
+        }
         return;
       }
       var video = null, dan = null, sub = null;
