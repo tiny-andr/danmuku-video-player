@@ -1433,6 +1433,17 @@ fn ui_ready(app: tauri::AppHandle) {
         let _ = win.set_focus();
     }
 }
+/// mpv 通路的全屏：只切 Tauri 主窗口的原生全屏，不让 WebView2 进入 HTML 全屏。
+/// WebView2 的 HTML 全屏会变成不透明黑层，直接盖死底下的 mpv 宿主子窗口；
+/// 原生窗口全屏时透明 webview 仍然透得出独立子窗口的画面。
+#[tauri::command]
+async fn window_set_fullscreen(app: AppHandle, fullscreen: bool) -> Result<(), String> {
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "找不到主窗口".to_string())?;
+    win.set_fullscreen(fullscreen)
+        .map_err(|e| format!("切换全屏失败: {e}"))
+}
 #[tauri::command]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -1509,7 +1520,8 @@ pub fn run() {
             mpv_set_aspect_override,
             mpv_set_video_rotate,
             mpv_screenshot,
-            ui_ready
+            ui_ready,
+            window_set_fullscreen
         ])
         .manage(MpvState::default())
         .setup(|app| {

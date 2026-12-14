@@ -20,7 +20,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 | `src/native-timeline.js` | 假 `<video>` 垫片：时间轴/事件由 mpv 的 250ms 状态推送伪造 |
 | `src/vendor/artplayer.js` | 播放器内核，本地副本，**不要改** |
 | `src/vendor/artplayer-plugin-danmuku.js` | 弹幕插件，本地副本，只在必要时打补丁（`.orig.js` 保留原版） |
-| `src-tauri/src/lib.rs` | 命令注册与薄壳：文件系统命令（`fs_stat` / `scan_folder` / `scan_subtitles` / `pair_danmaku` / `read_text` / `reveal_path` / 选文件）、29 条 `mpv_*` 命令、`MpvState` 与 250 ms 状态推送、旧缓存产物过滤（`CACHE_TAG` / `is_cache_name`） |
+| `src-tauri/src/lib.rs` | 命令注册与薄壳：文件系统命令（`fs_stat` / `scan_folder` / `scan_subtitles` / `pair_danmaku` / `read_text` / `reveal_path` / 选文件）、29 条 `mpv_*` 命令、`window_set_fullscreen`（mpv 原生全屏桥）、`MpvState` 与 250 ms 状态推送、旧缓存产物过滤（`CACHE_TAG` / `is_cache_name`） |
 | `src-tauri/src/ipc.rs` | mpv JSON IPC 客户端（Windows 命名管道，`PeekNamedPipe` 轮询读）：命令收发、`request_id`/`event` 分发、断线感知 |
 | `src-tauri/src/proc.rs` | mpv 子进程：16 条启动参数、`CREATE_NO_WINDOW`、Job Object（`KILL_ON_JOB_CLOSE`）、看门狗、`quit`→`kill` 收尾 |
 | `src-tauri/src/hostwnd.rs` | Win32 宿主子窗口（mpv 的渲染容器）：`CreateWindowExW` / `MoveWindow` / `SetWindowPos(HWND_BOTTOM)` / 显隐 / 销毁 |
@@ -64,6 +64,7 @@ where F: FnOnce() -> T + Send + 'static, T: Send + 'static
 - `read_capped(path, MAX_READ_BYTES)` 是**所有整读路径的强制入口**（弹幕 / 文本），超限即 Err。弹幕路径把 Err 当「没有弹幕」静默处理，文本路径把 Err 交给 toast。
 - `run()` 顺序：**`.plugin(tauri_plugin_single_instance)` 必须第一个** → 其余插件 → `.manage(...)`（`PendingOpen` / `MpvState`）→ `.invoke_handler(generate_handler![...])` → `setup`（设窗口标题、把 argv 里的视频存进 `PendingOpen`、延迟 300 ms 后台初始化 mpv）→ 关窗事件里 `MpvState::shutdown()`。前端命令清单以 `generate_handler!` 为准。
 - 其余 29 条 `mpv_*` 命令（初始化 / 播放控制 / 切轨 / 字幕属性 / 画面几何 / 截图）都是「`mpv_inner(app)` + `blocking()` + 一条 IPC」的薄壳，参数语义见 `research/mpv-p1-rust.md` / `mpv-p2-rust.md`。
+- `window_set_fullscreen(fullscreen)`：mpv 通路全屏专用，调 Tauri `win.set_fullscreen()` 切主窗口原生全屏。不要改成前端 `window.setFullscreen`（ACL 没开，且浏览器原生全屏会黑屏，见 §5）。
 
 ### 3.3 `ipc.rs` — mpv JSON IPC（Windows 命名管道）
 
@@ -199,6 +200,7 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 - 打开文件夹：`scan_folder` 产出剧集列表（`Episode { path, name, hasDanmaku }`），按自然序排列，双击切集走**同源换集**路径（不重建播放器）。
 - 拖放：拖入视频 = 打开；拖入字幕 = 登记进字幕菜单并立即挂载（`addDroppedSubtitle` → `mountMpvSubtitle`）；拖入弹幕 XML/JSON = 登记并应用。
 - 换片不再需要取消后台转码任务（P3 之后没有转码任务）；只需 `mpvOpenVideoAsync` + `pushMpvSubtitleStyle(true)`（延时/位置跨文件重推）+ `applyMpvFit()`。
+- **全屏**：`createPlayer` 在 mpv 模式下调用 `installMpvFullscreen()` 拦截标准 Fullscreen API。`Element.prototype.requestFullscreen` 改走 `window_set_fullscreen(true)`，`Document.prototype.exitFullscreen` 改走 `false`，并用假 `document.fullscreenElement` 驱动 Artplayer/screenfull 的 `fullscreenchange` 状态；`body.bplayer-native-fs` 期间藏 `.toolbar`/`.infobar`、把 `.stage` 固定为 `100vw×100vh`；Esc 由前端捕获后调 `exitFullscreen`（原生窗口不会自动退）。不要改回浏览器原生全屏，也不要移动 Artplayer 的 DOM。
 
 ### 3.10 弹幕
 
@@ -273,7 +275,7 @@ cargo test --lib                     # Rust 单测 37 条（都不需要片源�
 
 37 条构成：`lib.rs` 18（文件名规则、自然排序、弹幕配对、64 MB 上限、画面几何参数归一化）、`open_file` 9（argv 解析）、`ipc` 5（消息分类 / 半行切分 / 交错与乱序分发 / 管道路径）、`proc` 2（16 条启动参数、坏参数 spawn 前 Err）、`hostwnd` 2（类名与宽字符串、空句柄）、`blocking` 1。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
 
-前端那批「从 `index.html` 抠真函数跑」的脚本在 `H:\tmp\bplayer-audit\`（**不入库**，属临时资产，系统清理可能删掉）——**P3 删掉旧链路后，涉及探测/转码/流式/PGS/字幕 blob 的脚本（a2..a10、b1、b4 里的一部分）已随被测函数一起失效，不要再跑**。有效的只剩 `syntax-check.mjs`、`toast-stack-test.mjs`、`b2-fit-mode-test.mjs`（videoPictureBox 部分）、`b3-resume-test.mjs`、`contract-check.mjs`。改前端后至少跑 `syntax-check.mjs` + `node --check src/native-player.js`。
+前端那批「从 `index.html` 抠真函数跑」的脚本在 `H:\tmp\bplayer-audit\`（**不入库**，属临时资产，系统清理可能删掉）——**P3 删掉旧链路后，涉及探测/转码/流式/PGS/字幕 blob 的脚本（a2..a10、b1、b4 里的一部分）已随被测函数一起失效，不要再跑**。有效的只剩 `syntax-check.mjs`、`toast-stack-test.mjs`、`b2-fit-mode-test.mjs`（videoPictureBox 部分）、`b3-resume-test.mjs`、`contract-check.mjs`，以及 `mpv-fullscreen-test.mjs`（从 index.html 抠全屏桥函数、用假 DOM/CDP 桩验原生全屏切换、假 `fullscreenElement`、Esc 退出与幂等）。改前端后至少跑 `syntax-check.mjs` + `node --check src/native-player.js`。
 
 ## 5. 硬性约束（都是踩过的坑）
 
@@ -290,6 +292,8 @@ cargo test --lib                     # Rust 单测 37 条（都不需要片源�
 **弹幕卡顿＝垫片时钟只有 4 Hz（2026-11-19 用户实测）**：`DesktopNativeTimeline.create()` 默认 `mode: 'interval'`，`currentTime` 每 250 ms 才跳一次；弹幕插件按它逐帧取时间，表现是「走两步停一步」（老版本用真 `<video>`，时间轴是浏览器逐帧推进的，所以没这问题）。**必须传 `mode: 'raf'` + `pollHz: 4` + `extrapolate: true`**：每帧用「锚点 + 墙钟 × 倍速」外推、250 ms 拉真实值校准。验收判据：连采 60 个 rAF 帧，`currentTime` 变化帧数应 > 55、最大单帧跳变 < 16 ms（修复前是 60 帧里只有 ~4 次变化）。
 
 **全屏弹幕卡顿＝mpv 和透明 WebView2 抢 GPU（2026-12-15 用户实测）**：大分辨率片源全屏、高刷新率显示器下（本机 165 Hz），弹幕采用 CSS transition 走合成线程，等于每秒让透明 WebView2 整窗重合成 165 次；mpv 默认 `lanczos` 缩放 + HDR tone mapping 同时占 3D 引擎约 60%，两者相加超过可用帧预算，rAF 从 6 ms 掉到 27–40 ms，弹幕看起来一顿一顿。排查时先隐藏弹幕 / 暂停 mpv 做对照，并同时看 GPU 引擎计数与 CDP rAF 采样——弹幕时钟和队列长度此时都正常，不要误修回旧问题。`--scale=bicubic` 能把 mpv 3D 从约 61% 降到约 42%，明显缓解；要根治需把弹幕位移从 CSS transition 改为约 60 fps 的 JS 驱动（165 Hz 下的合成测试 0 次掉帧，lanczos 负载也能扛住），不要靠关弹幕或全局降低画质。
+
+**mpv 通路全屏必须走 Tauri 原生窗口，不能触发 WebView2 HTML 全屏**：用户实测全屏有声音、有弹幕但整屏黑。Artplayer 原生全屏走 Fullscreen API；WebView2 真的进入 HTML 全屏后，整块 webview 变成不透明黑层，盖死下面独立的 `BplayerMpvHost` 子窗口（即使宿主 rect 正确、fake `<video>` 隐藏也黑）。修复是在 mpv 模式 `installMpvFullscreen()` 重写 `Element.prototype.requestFullscreen` / `Document.prototype.exitFullscreen`，改调 Rust `window_set_fullscreen` 切 Tauri 主窗口原生全屏；同时重写 `Document.prototype.fullscreenElement/fullscreenEnabled` 让 Artplayer 仍认为全屏成功（图标、`.art-fullscreen`、resize 事件照常）。全屏布局靠 `body.bplayer-native-fs`：藏 `.toolbar/.infobar`、`.stage` 固定铺满 `100vw×100vh` 且 `z-index` 只能高于背景、必须低于外侧浮层（当前 `1`；`.block-panel` 是 `70`、设置遮罩 `90`、播放列表 `60`，**不能设 9999** 否则全屏里点弹幕密度等按钮时面板会被 stage 盖住）、`#pageBg` 仅换黑底**不能去掉 clip-path 挖洞**（JS `setPageHole` 仍要在它上面挖出宿主矩形）。**不要用 `.art-video-player{position:fixed;...}` 或移动 DOM**：实测 fixed 根节点会被 stage 的 overflow/层级裁切并导致黑屏/工具栏残留，移动 DOM 又会让 `#player video` 等选择器取不到元素。原生全屏没有 Esc 自动退出，前端捕获阶段监听 Esc。退出后 Tauri 恢复原窗口位置/尺寸，需验证；不要用 `window.__TAURI__.window.getCurrentWindow().setFullscreen`（默认 ACL 拒绝 `plugin:window|set_fullscreen`）。
 
 **音轨规则（mpv 内核）**：mpv 自己解码每一条音轨，默认按容器 `default` 标记选轨；前端只做菜单（`setAid`），**不要**再引入"探测内核能不能解 / 转码 / 隔离"这类逻辑 —— 那套（`probe_mkv_tracks` / `classifyAudio` / `pin` / `ensureAudioTrack`）已随 P3 整体删除。
 

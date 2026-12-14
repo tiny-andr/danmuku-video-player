@@ -124,6 +124,18 @@
      控制条(.art-bottom 的渐变)、弹幕层、面板的底色保持不动，那些本来就在画面上。 */
   #player .art-video-player { background-color: transparent; }
   #player .art-video { background-color: transparent; }
+  /* mpv 通路不能走浏览器原生全屏：WebView2 进入 HTML 全屏后会变成不透明黑层，
+     盖住底下的 mpv 宿主子窗口（有声音、有弹幕，但整屏黑）。改由 Tauri 把主窗口
+     切成原生全屏后，页面自己把播放区铺满视口：藏掉工具栏/信息栏，stage 提到最上层。
+     不能动 #pageBg 的 clip-path —— 底下宿主窗口正是靠它挖的洞透出来的；只把底色换黑，
+     全屏时上下黑边就是纯黑。 */
+  body.bplayer-native-fs .toolbar,
+  body.bplayer-native-fs .infobar { display: none; }
+  body.bplayer-native-fs .stage {
+    position: fixed; inset: 0; z-index: 1; width: 100vw; height: 100vh;
+    border: 0; border-radius: 0; box-shadow: none;
+  }
+  body.bplayer-native-fs #pageBg { background: #000; }
   .placeholder {
     position: absolute; inset: 0; z-index: 5; cursor: pointer; text-align: center;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
@@ -1052,7 +1064,10 @@
     // 下面 option.proxy 返回的就是它。没加载 native-player.js（浏览器直开 / 老版本）时
     // mpv 为 null，整套退回原来的真 <video> 行为 —— 这是 P1 的「旁路优先」开关。
     var mpv = mpvLayer();
-    if (mpv) mpv.attach();
+    if (mpv) {
+      mpv.attach();
+      installMpvFullscreen();
+    }
 
     art = new Artplayer({
       container: $('player'),
@@ -1524,6 +1539,62 @@
    */
   function mpvLayer() {
     return window.DesktopNativePlayer || null;
+  }
+
+  /* mpv 通路的全屏桥。
+   *
+   * Artplayer（含 screenfull）走标准 Fullscreen API：调 requestFullscreen() 后
+   * 用 getter 读 document.fullscreenElement 判断状态。WebView2 一旦真的进入
+   * HTML 全屏，整块 webview 会变成不透明黑层，压住下方独立的 mpv 宿主子窗口
+   * —— 声音和弹幕都在，画面全黑。普通窗口下透明是正常的，所以只能在这条 API
+   * 入口上改道：
+   *   requestFullscreen → Tauri 原生窗口全屏（画面仍由宿主子窗口透明透出）
+   *   exitFullscreen    → 退出原生窗口全屏
+   * 同时维护一个假的 fullscreenElement，让 Artplayer 的 fullscreen 状态、
+   * 图标和 `.art-fullscreen` 类照常工作；全屏态的铺满由 CSS
+   * `body.bplayer-native-fs` 负责，不迁移 DOM，避免选择器与事件引用断裂。
+   *
+   * 原生窗口全屏没有浏览器的 Esc 自动退出，需要自己补一个捕获阶段的 Esc。
+   * 只有 mpv 模式调用本函数；没加载 native-player.js 的浏览器直开仍走原生 API。 */
+  var mpvFullscreenInstalled = false;
+  var mpvFullscreenEl = null;
+  function installMpvFullscreen() {
+    if (mpvFullscreenInstalled) return;
+    mpvFullscreenInstalled = true;
+    function setNativeFullscreen(on) {
+      return window.__TAURI__.core.invoke('window_set_fullscreen', { fullscreen: !!on });
+    }
+    function applyMpvFullscreen(el) {
+      mpvFullscreenEl = el || null;
+      if (mpvFullscreenEl) document.body.classList.add('bplayer-native-fs');
+      else document.body.classList.remove('bplayer-native-fs');
+      document.dispatchEvent(new Event('fullscreenchange'));
+      syncMpvRect();
+    }
+    Element.prototype.requestFullscreen = function () {
+      var el = this;
+      if (mpvFullscreenEl === el) return Promise.resolve();
+      return setNativeFullscreen(true).then(function () { applyMpvFullscreen(el); });
+    };
+    Document.prototype.exitFullscreen = function () {
+      if (!mpvFullscreenEl) return Promise.resolve();
+      return setNativeFullscreen(false).then(function () { applyMpvFullscreen(null); });
+    };
+    Object.defineProperty(Document.prototype, 'fullscreenElement', {
+      configurable: true,
+      get: function () { return mpvFullscreenEl; }
+    });
+    Object.defineProperty(Document.prototype, 'fullscreenEnabled', {
+      configurable: true,
+      get: function () { return true; }
+    });
+    document.addEventListener('keydown', function (e) {
+      if (mpvFullscreenEl && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        document.exitFullscreen();
+      }
+    }, true);
   }
 
   // clip-path 的 path(evenodd, ...) 支持与否：只在第一次判断，结果缓存。
