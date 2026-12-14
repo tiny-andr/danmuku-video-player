@@ -22,7 +22,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 | `src/vendor/artplayer-plugin-danmuku.js` | 弹幕插件，本地副本，只在必要时打补丁（`.orig.js` 保留原版） |
 | `src-tauri/src/lib.rs` | 命令注册与薄壳：文件系统命令（`fs_stat` / `scan_folder` / `scan_subtitles` / `pair_danmaku` / `read_text` / `reveal_path` / 选文件）、29 条 `mpv_*` 命令、`MpvState` 与 250 ms 状态推送、旧缓存产物过滤（`CACHE_TAG` / `is_cache_name`） |
 | `src-tauri/src/ipc.rs` | mpv JSON IPC 客户端（Windows 命名管道，`PeekNamedPipe` 轮询读）：命令收发、`request_id`/`event` 分发、断线感知 |
-| `src-tauri/src/proc.rs` | mpv 子进程：15 条启动参数、`CREATE_NO_WINDOW`、Job Object（`KILL_ON_JOB_CLOSE`）、看门狗、`quit`→`kill` 收尾 |
+| `src-tauri/src/proc.rs` | mpv 子进程：16 条启动参数、`CREATE_NO_WINDOW`、Job Object（`KILL_ON_JOB_CLOSE`）、看门狗、`quit`→`kill` 收尾 |
 | `src-tauri/src/hostwnd.rs` | Win32 宿主子窗口（mpv 的渲染容器）：`CreateWindowExW` / `MoveWindow` / `SetWindowPos(HWND_BOTTOM)` / 显隐 / 销毁 |
 | `src-tauri/src/blocking.rs` | `blocking()`：把阻塞 IO 丢进 spawn_blocking 线程池，命令薄壳统一用它 |
 | `src-tauri/src/open_file.rs` | 从命令行参数/文件关联打开视频：argv 解析、待打开文件 state、`take_open_file` 命令、`bplayer://open-file` 事件 |
@@ -93,20 +93,20 @@ impl MpvIpc {
 ### 3.4 `proc.rs` — mpv 子进程
 
 ```rust
-pub fn mpv_args(host_hwnd: isize, pipe_name: &str) -> Vec<String>   // 固定 15 条
+pub fn mpv_args(host_hwnd: isize, pipe_name: &str) -> Vec<String>   // 固定 16 条
 pub(crate) fn hidden_command(program) -> Command                    // CREATE_NO_WINDOW
 mod job { pub fn assign(child: &Child) -> bool }                    // KILL_ON_JOB_CLOSE
 pub struct MpvProc { .. }        // spawn(host, pipe, exe) / pid / is_alive / kill(ipc)
 pub fn spawn_watchdog(probe, on_dead)                               // 每 2 s 一轮
 ```
 
-- **15 条启动参数**（顺序无关，一条都不能少；单测逐条 + 数量断言）：`--wid=<uint32>`、`--input-ipc-server=\\.\pipe\<name>`、`--no-config`、`--no-terminal`、`--no-input-default-bindings`、`--idle=yes`、`--keep-open=yes`、`--osc=no`、`--force-window=yes`、`--hwdec=auto-safe`、`--gpu-api=d3d11`、`--sub-auto=fuzzy`、`--osd-level=0`、`--hdr-compute-peak=no`、`--tone-mapping=bt.2446a`。最后两条是 2026-11-19 为核显加的：本机只有 Intel UHD 770（无独显），播 4K HDR 片并把窗口拉到 4K 全屏时 GPU 3D 引擎打满 98%、mpv 每秒丢 3.4 帧 —— tone mapping 是核显上最贵的一步，关掉峰值直方图分析 + 换成单 pass 的 bt.2446a 后丢帧降到约 1/3。少 `--force-window` 就没渲染窗口、少 `--idle` 无片即退、少 `--keep-open` 播完关窗；`--gpu-api=d3d11` 固定后端是因为默认 `auto` 先试 Vulkan，失败会重建 VO（出画慢 / 偶发黑屏）。
+- **16 条启动参数**（顺序无关，一条都不能少；单测逐条 + 数量断言）：`--wid=<uint32>`、`--input-ipc-server=\\.\pipe\<name>`、`--no-config`、`--no-terminal`、`--no-input-default-bindings`、`--idle=yes`、`--keep-open=yes`、`--osc=no`、`--force-window=yes`、`--hwdec=auto-safe`、`--gpu-api=d3d11`、`--sub-auto=fuzzy`、`--osd-level=0`、`--hdr-compute-peak=no`、`--tone-mapping=bt.2446a`、`--scale=bicubic`。`--hdr-compute-peak=no` 与 `--tone-mapping=bt.2446a` 是 2026-11-19 为核显加的：本机只有 Intel UHD 770（无独显），播 4K HDR 片并把窗口拉到 4K 全屏时 GPU 3D 引擎打满 98%、mpv 每秒丢 3.4 帧 —— tone mapping 是核显上最贵的一步，关掉峰值直方图分析 + 换成单 pass 的 bt.2446a 后丢帧降到约 1/3。`--scale=bicubic` 是 2026-12-15 为全屏弹幕加的：默认 lanczos 在 2560×1369 全屏 + 165 Hz 下 mpv 3D 约 61%、WebView2 GPU 约 27%，透明弹幕层抢不到帧；bicubic 把 mpv 3D 降到约 42%，全屏弹幕实测明显变顺。少 `--force-window` 就没渲染窗口、少 `--idle` 无片即退、少 `--keep-open` 播完关窗；`--gpu-api=d3d11` 固定后端是因为默认 `auto` 先试 Vulkan，失败会重建 VO（出画慢 / 偶发黑屏）。
 - `hidden_command()` 统一加 `CREATE_NO_WINDOW`：解析顺序里的 `mpv.com` 是同构建的**控制台**外壳，不加会随每次启动弹黑框（`mpv.exe` 本身是 GUI 子系统，见 §5）。spawn 时三个标准句柄全置 null，不继承宿主的管道。
 - **Job Object**：`JOB: OnceLock<Option<JobHandle>>`，`CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，spawn 后 `assign()`。父进程无论怎么死（关窗 / 崩溃 / 任务管理器强杀），内核都会连带杀掉 mpv —— 光靠 window 事件回调不够，强杀时回调根本不执行，mpv 会变孤儿继续占音频设备。绑定失败只 `eprintln!`，不影响播放。
 - `kill(ipc)`：先 IPC 发 `quit` 让它 flush 并释放音频设备（回复大概率收不到，失败不报错）→ 等 2 s → 超时 `Child::kill` + `wait` 回收。
 - 看门狗 `spawn_watchdog(probe, on_dead)`：每 2 s 调一次 `probe()`，返回 `Probe::{Alive, Dead(reason), Stop}`；`Dead` 由 lib.rs 转成 `mpv://died {reason}` 发事件后线程退出。
 - **mpv.exe 定位顺序**在 `lib.rs::resolve_mpv()`（不在本模块，因为要用 `AppHandle` 解析资源目录）：`BaseDirectory::Resource` 的 `mpv/mpv.exe` → 同目录 `mpv.com` → `PATH` → 开发兜底 `<cwd|仓库根>/tmp/spike-embed/mpv/`。失败时 Err 里带**全部尝试过的路径**。
-- 单测 2 条：15 条参数逐条 + 数量断言；坏 HWND / 不存在的 exe 必须在 spawn 之前 Err（否则会先起一个没有宿主的 mpv）。
+- 单测 2 条：16 条参数逐条 + 数量断言；坏 HWND / 不存在的 exe 必须在 spawn 之前 Err（否则会先起一个没有宿主的 mpv）。
 
 ### 3.5 `hostwnd.rs` — Win32 宿主子窗口
 
@@ -271,7 +271,7 @@ Start-Process 'src-tauri\target\release\danmuku-video-player.exe'
 cargo test --lib                     # Rust 单测 37 条（都不需要片源）：argv 解析、文件名/排序、IPC 分发、mpv 启动参数、宿主窗口
 ```
 
-37 条构成：`lib.rs` 18（文件名规则、自然排序、弹幕配对、64 MB 上限、画面几何参数归一化）、`open_file` 9（argv 解析）、`ipc` 5（消息分类 / 半行切分 / 交错与乱序分发 / 管道路径）、`proc` 2（15 条启动参数、坏参数 spawn 前 Err）、`hostwnd` 2（类名与宽字符串、空句柄）、`blocking` 1。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
+37 条构成：`lib.rs` 18（文件名规则、自然排序、弹幕配对、64 MB 上限、画面几何参数归一化）、`open_file` 9（argv 解析）、`ipc` 5（消息分类 / 半行切分 / 交错与乱序分发 / 管道路径）、`proc` 2（16 条启动参数、坏参数 spawn 前 Err）、`hostwnd` 2（类名与宽字符串、空句柄）、`blocking` 1。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
 
 前端那批「从 `index.html` 抠真函数跑」的脚本在 `H:\tmp\bplayer-audit\`（**不入库**，属临时资产，系统清理可能删掉）——**P3 删掉旧链路后，涉及探测/转码/流式/PGS/字幕 blob 的脚本（a2..a10、b1、b4 里的一部分）已随被测函数一起失效，不要再跑**。有效的只剩 `syntax-check.mjs`、`toast-stack-test.mjs`、`b2-fit-mode-test.mjs`（videoPictureBox 部分）、`b3-resume-test.mjs`、`contract-check.mjs`。改前端后至少跑 `syntax-check.mjs` + `node --check src/native-player.js`。
 
@@ -288,6 +288,8 @@ cargo test --lib                     # Rust 单测 37 条（都不需要片源�
 
 **弹幕队列必须按时间窗口注入，全量喂给插件会每帧扫全片（2026-11-19 真片实测）**：用户拿一部 143 分钟、**61566 条**弹幕的片子（`All.Wishes.Come.True.2026.2160p...mkv`）测出来弹幕"走两步停一步"，而 mpv 画面不掉帧（开/关弹幕时 mpv 8 秒丢帧 24 vs 23，几乎一样）—— 卡的只有 WebView 这层。根因在弹幕插件 `update()`：它每帧遍历自己的 `wait`/`ready`/`emit` 三个状态数组，全量注入时等于每帧扫 61566 条，实测**每帧 JS 5–21ms、rAF 从 165fps 掉到 86fps**。修法是 `applyDanmaku()` 只注入**当前时间窗口**（`danmakuWindowSlice`：`[t-180s, t+180s]`），播放中每 150 秒滚一次窗口重新 `p.load()`，插件内部常驻 2–3 千条。**这不是"截断"**：全量仍留在 `danmakuList` 里，任意时间点都能看到该时段的弹幕（用户明确否决过"按顺序截断前 N 条"的做法 —— 那样只有片头有弹幕）。参考 B 站官方接口同样是分段加载：`x/v2/dm/web/seg.so`，`segment_index` 按 **6 分钟**一包、**每包上限 6000 条**（见 bilibili-API-collect 的 `danmaku_proto.md`），不是把整片弹幕一次下发。滚动 reload 会让屏幕上正在飞的弹幕闪一下，这是窗口化的必然代价，用"2.5 分钟闪一帧"换"每帧卡 10ms"。
 **弹幕卡顿＝垫片时钟只有 4 Hz（2026-11-19 用户实测）**：`DesktopNativeTimeline.create()` 默认 `mode: 'interval'`，`currentTime` 每 250 ms 才跳一次；弹幕插件按它逐帧取时间，表现是「走两步停一步」（老版本用真 `<video>`，时间轴是浏览器逐帧推进的，所以没这问题）。**必须传 `mode: 'raf'` + `pollHz: 4` + `extrapolate: true`**：每帧用「锚点 + 墙钟 × 倍速」外推、250 ms 拉真实值校准。验收判据：连采 60 个 rAF 帧，`currentTime` 变化帧数应 > 55、最大单帧跳变 < 16 ms（修复前是 60 帧里只有 ~4 次变化）。
+
+**全屏弹幕卡顿＝mpv 和透明 WebView2 抢 GPU（2026-12-15 用户实测）**：大分辨率片源全屏、高刷新率显示器下（本机 165 Hz），弹幕采用 CSS transition 走合成线程，等于每秒让透明 WebView2 整窗重合成 165 次；mpv 默认 `lanczos` 缩放 + HDR tone mapping 同时占 3D 引擎约 60%，两者相加超过可用帧预算，rAF 从 6 ms 掉到 27–40 ms，弹幕看起来一顿一顿。排查时先隐藏弹幕 / 暂停 mpv 做对照，并同时看 GPU 引擎计数与 CDP rAF 采样——弹幕时钟和队列长度此时都正常，不要误修回旧问题。`--scale=bicubic` 能把 mpv 3D 从约 61% 降到约 42%，明显缓解；要根治需把弹幕位移从 CSS transition 改为约 60 fps 的 JS 驱动（165 Hz 下的合成测试 0 次掉帧，lanczos 负载也能扛住），不要靠关弹幕或全局降低画质。
 
 **音轨规则（mpv 内核）**：mpv 自己解码每一条音轨，默认按容器 `default` 标记选轨；前端只做菜单（`setAid`），**不要**再引入"探测内核能不能解 / 转码 / 隔离"这类逻辑 —— 那套（`probe_mkv_tracks` / `classifyAudio` / `pin` / `ensureAudioTrack`）已随 P3 整体删除。
 

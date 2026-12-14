@@ -129,6 +129,10 @@ pub fn mpv_args(host_hwnd: isize, pipe_name: &str) -> Vec<String> {
         // 两条一起上把丢帧降到 1/3。独立显卡用户可以改回来（未来做成设置项）。
         "--hdr-compute-peak=no".into(),
         "--tone-mapping=bt.2446a".into(),
+        // 默认 lanczos 在 Intel UHD 770 + 1440p 全屏 + 165Hz 下会把 3D 引擎占到 60% 以上，
+        // 透明 WebView2 的弹幕合成抢不到帧，rAF 掉到 30ms。bicubic 把占用降到约 42%，
+        // 全屏弹幕实测明显变顺；换成 bilinear 更轻，但大屏下画质会明显发软。
+        "--scale=bicubic".into(),
     ]
 }
 
@@ -265,10 +269,11 @@ mod tests {
             "--osd-level=0",
             "--hdr-compute-peak=no",
             "--tone-mapping=bt.2446a",
+            "--scale=bicubic",
         ] {
             assert!(args.iter().any(|a| a == expected), "缺少启动参数 {expected}");
         }
-        assert_eq!(args.len(), 15, "参数集合要精确，多出来的也要解释清楚");
+        assert_eq!(args.len(), 16, "参数集合要精确，多出来的也要解释清楚");
     }
 
     /// 传 0 或指向不存在的 exe 时必须在 spawn 之前就 Err —— 否则会先起一个没有宿主的
