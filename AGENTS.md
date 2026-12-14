@@ -15,7 +15,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 
 | 文件 | 职责 |
 |---|---|
-| `src/index.html` (~3700 行) | 整个前端。播放器装配、弹幕、字幕菜单 + 字幕样式/延时、音轨菜单、画面适配、循环方式（齿轮菜单）、停止播放、断点续播、设置页、拖放、进度胶囊 |
+| `src/index.html`（单文件） | 整个前端。播放器装配、弹幕、字幕菜单 + 字幕样式/延时、音轨菜单、画面适配、循环方式（齿轮菜单）、控制栏下一集、停止播放、断点续播、设置页、拖放、进度胶囊 |
 | `src/vendor/artplayer.js` | 播放器内核，本地副本，**不要改** |
 | `src/vendor/artplayer-plugin-danmuku.js` | 弹幕插件，本地副本，只在必要时打补丁（`.orig.js` 保留原版） |
 | `src-tauri/src/lib.rs` | 命令注册、选文件/选文件夹、目录扫描、`reveal_path`、`sidecar_cache_files` |
@@ -375,6 +375,8 @@ function nextEpisodeIndex(mode, cur, len, rnd)   // 纯函数，可离线单测
 - 调用点是 `art.on('video:ended')` → `window.__BplayerNext()`（`initDesktop` 内）。换集走 `desktopLoadVideo(ep.path, null, next)`，并接 `.catch` 弹提示 —— 换集失败不能变成 unhandled rejection（画面停住却没有任何提示）。
 - 换集与原地重播都发生在 `ended` 之后：原生 `ended` 监听已经删掉续播记录，所以重播不会重新弹「继续 / 从头」。
 
+控制栏左组（停止、播放/暂停右边）另有手动「下一集」按钮：`mountNextControl()` 插 `#ctlNext`（`.art-control-next`），点击走 `window.__BplayerNextEpisode()`，目标由纯函数 `manualNextIndex(mode, cur, len, rnd)` 决定。与播完自动换集不同，**手动点击在单集循环下也要真的换到下一集**，随机播放沿用「除当前集以外」的挑法；列表只有一集或当前片不在列表里时 `manualNextIndex()` 返回 `-1` 且按钮置灰。可用性来自 `window.__BplayerNextState()`（`playlist.length > 1 && currentEpIndex` 在列表范围内），`refreshNextControl()` 在 `renderPlaylist()` 末尾和 `art.on('control')` 显示控制栏时刷新 —— 只在创建按钮时算一次会一直停在旧状态。置灰时点击仍 `stopPropagation()`，不换集也不穿透触发播放/暂停。
+
 ## 4. 构建与验证
 
 ```powershell
@@ -402,6 +404,7 @@ npm run test:audio                   # 前端选轨决策单测（从 index.html
 npm run test:danmaku                 # 同屏重复弹幕去重的单测（同样抠真函数跑）
 npm run test:seek                    # 跳播补场的判据 + 插件几何（seekTo / refit / roll / liveFrac）
 npm run test:loop                    # 循环方式决策（nextEpisodeIndex：三档去向 + 非法输入）
+npm run test:next                    # 控制栏下一集按钮：挂载位置、禁用态、点击不穿透、状态刷新与手动目标
 npm run test:folder                  # 打开文件夹后自动开播决策（folderStartIndex：有剧集→0，空/坏数据→-1）
 ```
 
@@ -493,6 +496,8 @@ $env:SPARSE_TEST_SRC='<mkv>'; $env:SPARSE_TEST_TRACK='9'; $env:SPARSE_TEST_ASS='
 **播完不能静默停住**：`ended` 的去向只有两处 —— 换集或原地重播。三种循环方式（列表 / 单集 / 随机）都必须落在其中一条上，没有播放列表或当前片不在列表里时 `nextEpisodeIndex()` 返回 `-1` → 原地重播。**不要把「没有下一集就什么都不做」加回来**（那是旧行为：播完最后一集就停）。随机播放**不能挑回当前集** —— 挑回当前集等于单集循环，用户会以为随机没生效；实现上是在 `len-1` 个候选里取再跳过当前集的位置。
 
 **换集失败要有提示**：`__BplayerNext` 里 `desktopLoadVideo(...)` 必须接 `.catch` 弹 toast。不接的话，文件被删 / 网络盘断连时换集 reject 会变成 unhandled rejection，用户只看到画面停住、没有任何提示。
+
+**手动「下一集」和播完自动换集不是一套规则**：自动换集按循环方式决定（单集循环原地重播），手动按钮则明确要换片，走 `manualNextIndex()`：单集循环也往前换、列表末集回到第一集、随机不挑当前集；只有列表 ≤ 1 集或当前片不在列表里时才置灰。按钮可用性必须在 `renderPlaylist()` 与控制栏重新显示时刷新，不能只在 `mountNextControl()` 创建时算一次。
 
 **齿轮菜单只认 `art.setting.add()`**：控制栏右下角那个齿轮是 Artplayer 的 setting 面板，条目只有两个来源 —— `option.playbackRate / aspectRatio / flip / subtitleOffset` 生成的内置项，和 `option.settings` / `art.setting.add()` 传进去的自定义项。自己在控制栏塞按钮（`mountFitControl` 那种）**不会**出现在齿轮里，编译出来看着就是「改了代码齿轮没变化」。自定义项的 `onSelect` 要挂在**父项**上（叶子被点时 Artplayer 拿它的返回值刷新父项右侧文案）。
 

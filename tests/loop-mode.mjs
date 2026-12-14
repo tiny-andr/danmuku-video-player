@@ -47,9 +47,9 @@ function extractFn(text, name) {
   throw new Error(`函数 ${name} 的大括号不配平`);
 }
 
-const NAMES = ['isLoopMode', 'nextEpisodeIndex'];
+const NAMES = ['isLoopMode', 'nextEpisodeIndex', 'manualNextIndex'];
 const body = NAMES.map((n) => extractFn(src, n)).join('\n');
-const { isLoopMode, nextEpisodeIndex } = new Function(`${body}\nreturn { ${NAMES.join(', ')} };`)();
+const { isLoopMode, nextEpisodeIndex, manualNextIndex } = new Function(`${body}\nreturn { ${NAMES.join(', ')} };`)();
 
 let failed = 0;
 function check(label, got, want) {
@@ -108,6 +108,20 @@ check('len 非数字 → -1', nextEpisodeIndex('list', 0, undefined, 0), -1);
 // ---- 未知档位按默认（列表循环）走 ----
 check('未知档位 → 按列表循环', nextEpisodeIndex('off', 2, 3, 0), 0);
 check('undefined 档位 → 按列表循环', nextEpisodeIndex(undefined, 0, 3, 0), 1);
+
+// ---- 手动「下一集」：列表顺序，单集循环也真的换片，随机不含当前集 ----
+check('手动列表 第 1 集 → 第 2 集', manualNextIndex('list', 0, 3, 0), 1);
+check('手动列表 末集 → 回到第一集', manualNextIndex('list', 2, 3, 0), 0);
+check('手动单集循环 也真的换到下一集', manualNextIndex('one', 1, 5, 0), 2);
+check('手动单集循环 末集 → 回到第一集', manualNextIndex('one', 4, 5, 0), 0);
+check('手动随机 rnd=0 → 第一候选', manualNextIndex('shuffle', 2, 5, () => 0), 0);
+check('手动随机 rnd≈1 → 最后一集', manualNextIndex('shuffle', 2, 5, () => 0.999999), 4);
+check('手动随机 不挑回当前集', manualNextIndex('shuffle', 2, 5, () => 0.5) !== 2, true);
+check('手动未知档位 → 按列表顺序', manualNextIndex('off', 0, 3, 0), 1);
+check('手动 只有一集 → -1', manualNextIndex('list', 0, 1, 0), -1);
+check('手动 空列表 → -1', manualNextIndex('list', 0, 0, 0), -1);
+check('手动 当前片不在列表里 → -1', manualNextIndex('list', -1, 3, 0), -1);
+check('手动 cur 越界 → -1', manualNextIndex('list', 3, 3, 0), -1);
 
 console.log(failed ? `\n${failed} 条断言失败` : '\n全部通过');
 process.exit(failed ? 1 : 0);

@@ -105,6 +105,8 @@
     box-shadow: 0 24px 70px -28px rgba(251, 114, 153, .28), 0 14px 50px -24px rgba(123, 92, 255, .30);
   }
   #player { width: 100%; height: 100%; }
+  /* 手动「下一集」：列表只有一集 / 当前片不在列表里时置灰，点了也不动作。 */
+  .art-control.art-control-next.is-disabled { opacity: .32; cursor: default; }
   .placeholder {
     position: absolute; inset: 0; z-index: 5; cursor: pointer; text-align: center;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
@@ -607,6 +609,16 @@
       return pick;
     }
     return (cur + 1) % len;                     // 列表循环：末集回到第一集
+  }
+
+  /* 手动点「下一集」的目标（纯函数，不碰 DOM / 不读全局状态，能离线单测）。
+   * 和播完自动换集不同：用户明确要换集，所以单集循环也照样往下一集走；
+   * 随机播放沿用「除当前集以外」的挑法。没有列表 / 只有一集 / 当前集不在列表里返回 -1。 */
+  function manualNextIndex(mode, cur, len, rnd) {
+    if (!isLoopMode(mode)) mode = 'list';
+    if (!(len > 1) || !(cur >= 0) || cur >= len) return -1;
+    if (mode === 'shuffle') return nextEpisodeIndex('shuffle', cur, len, rnd);
+    return (cur + 1) % len;
   }
 
   /* 打开文件夹后立刻自动播哪一集（纯函数，不碰 DOM / 不读全局状态，能离线单测）。
@@ -1177,7 +1189,9 @@
     mountDensityControl();   // 弹幕密度入口挂在控制栏右列（齿轮左边）
     mountFitControl();       // 画面适配入口，挂在密度按钮左边
     mountStopControl();      // 停止播放，挂在左列最前面（播放按钮左边）
+    mountNextControl();      // 手动「下一集」挂在播放键右边（列表只有一集时置灰）
     mountLoopSetting();      // 循环方式：挂进齿轮菜单（Artplayer 自带 setting 面板）
+    art.on('control', function (show) { if (show) refreshNextControl(); });
 
     // 字幕样式：开播就套上存档那套，并在这些时机重排。
     // loadedmetadata 才知道真实画面尺寸；object-fit 变化不改变元素尺寸（ResizeObserver
@@ -1799,6 +1813,47 @@
     box.insertBefore(btn, box.firstChild);
   }
 
+  // ---- 手动「下一集」：控制栏左组，播放/暂停右边 ----
+  // 和停止按钮一样用原生 .art-control 插入，显隐/点击区跟自带控件一致。
+  // 列表只有一集、或者当前片不在列表里（直接打开单个文件）时置灰：点了不动作，
+  // 也不会照样触发播放/暂停。
+  var NEXT_ICON = '<svg class="art-icon" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<path d="M5 6l9 6-9 6z" fill="currentColor"/>' +
+    '<rect x="16.5" y="5.5" width="2.5" height="13" rx="1.25" fill="currentColor"/></svg>';
+
+  function refreshNextControl() {
+    var btn = $('ctlNext');
+    if (!btn) return;
+    var state = window.__BplayerNextState ? window.__BplayerNextState() : null;
+    var enabled = !!(state && state.available);
+    btn.classList.toggle('is-disabled', !enabled);
+    btn.setAttribute('aria-disabled', enabled ? 'false' : 'true');
+  }
+  window.__bplayerRefreshNext = refreshNextControl;
+
+  function mountNextControl() {
+    if ($('ctlNext')) return;
+    var box = (art && art.template && art.template.$controlsLeft) ||
+              document.querySelector('#player .art-controls-left');
+    if (!box) return;
+    var btn = document.createElement('div');
+    btn.className = 'art-control art-control-next';
+    btn.id = 'ctlNext';
+    btn.title = '下一集';
+    btn.setAttribute('role', 'button');
+    btn.setAttribute('aria-label', '下一集');
+    btn.innerHTML = NEXT_ICON;
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();   // 别让点击穿到播放器触发暂停
+      if (btn.classList.contains('is-disabled')) return;
+      if (window.__BplayerNextEpisode) window.__BplayerNextEpisode();
+    });
+    var play = box.querySelector('.art-control-playAndPause');
+    if (play && play.nextSibling) box.insertBefore(btn, play.nextSibling);
+    else box.appendChild(btn);
+    refreshNextControl();
+  }
+
   // ---- 循环方式：挂进 Artplayer 自带的齿轮菜单（控制栏右下角那个 ⚙） ----
   // 齿轮面板的条目只有两个来源：option.playbackRate / aspectRatio / flip / subtitleOffset
   // 生成的内置项，和 option.settings / art.setting.add() 传进去的自定义项。
@@ -2138,6 +2193,7 @@
         ul.appendChild(li);
       });
       $('plCount').textContent = playlist.length ? playlist.length + ' 集' : '';
+      refreshNextControl();
     }
 
     async function loadPlaylist(dir, open) {
@@ -3938,6 +3994,23 @@
       Promise.resolve(desktopLoadVideo(ep.path, null, next)).catch(function (e) {
         toast('切换失败：' + clipName(String(e), 40), 7000);
       });
+    };
+
+    // 控制栏「下一集」按钮：只在真的还有别的剧集时可用（列表 > 1 且当前集在列表里）。
+    // 与播完自动换集分开：手动点「下一集」在单集循环下也要真的换片，随机播放照旧乱序。
+    window.__BplayerNextState = function () {
+      return { available: playlist.length > 1 && currentEpIndex >= 0 && currentEpIndex < playlist.length };
+    };
+    window.__BplayerNextEpisode = function () {
+      if (!currentVideoPath) return false;
+      var next = manualNextIndex(appSettings.loop, currentEpIndex, playlist.length, Math.random);
+      if (next < 0) return false;
+      var ep = playlist[next];
+      if (!ep) return false;
+      Promise.resolve(desktopLoadVideo(ep.path, null, next)).catch(function (e) {
+        toast('切换失败：' + clipName(String(e), 40), 7000);
+      });
+      return true;
     };
 
     // 拖拽：Tauri 给真实路径（文件夹=播放列表；视频=零授权配对）

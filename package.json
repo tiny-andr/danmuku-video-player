@@ -10,6 +10,7 @@
     "test:danmaku": "node tests/danmaku-dedupe.mjs",
     "test:seek": "node tests/danmaku-seek.mjs",
     "test:loop": "node tests/loop-mode.mjs",
+    "test:next": "node tests/next-control.mjs",
     "test:folder": "node tests/folder-autoplay.mjs",
     "tauri": "tauri"
   },
