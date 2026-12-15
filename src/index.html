@@ -105,6 +105,8 @@
     box-shadow: 0 24px 70px -28px rgba(251, 114, 153, .28), 0 14px 50px -24px rgba(123, 92, 255, .30);
   }
   #player { width: 100%; height: 100%; background: transparent; }
+  /* 手动「下一集」：列表只有一集 / 当前片不在列表里时置灰，点了也不动作。 */
+  .art-control.art-control-next.is-disabled { opacity: .32; cursor: default; }
   /* 整屏渐变底图独立成一层：body 背景没法挖洞，它直接盖在 mpv 宿主子窗口上。
      z-index:-1 让它落在所有内容之后；播放时由 syncMpvRect() 用 clip-path 在视频
      矩形处挖洞（见 §5 的 mpv 几何说明）。 */
@@ -149,10 +151,12 @@
   body.dragover #player { box-shadow: inset 0 0 0 3px rgba(139, 92, 246, .7); }
   /* 提示改成容器 + 动态节点：以前只有一个 toast 节点，后一条提示会改写前一条的文本并
      重置计时器，连发两条时用户只看得见最后一条（「已挂载字幕」被「同步完成」吃掉）。
-     容器只负责居中与排列，每条提示各自管自己的寿命和倒计时条。 */
+     容器只负责定位与排列，每条提示各自管自己的寿命和倒计时条。
+     2026-12-13 用户要求：提示不再压在画面正中，改挂播放器左上角 —— 节点放在 #stage 里
+     绝对定位，跟着播放器走；工具栏换行也不会压到按钮上。 */
   .toast-stack {
-    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
-    display: flex; flex-direction: column; gap: 10px; align-items: center;
+    position: absolute; left: 16px; top: 16px;
+    display: flex; flex-direction: column; gap: 10px; align-items: flex-start;
     z-index: 99; pointer-events: none; max-width: min(80vw, 760px);
   }
   .toast {
@@ -424,6 +428,8 @@
       <span class="resume-text">上次看到 <b id="resumeTime">--:--</b></span>
       <button type="button" class="resume-btn primary" id="resumeContinue">继续播放</button>
     </div>
+    <!-- 提示容器：放在播放器里绝对定位（见 .toast-stack），弹在画面左上角而不是正中 -->
+    <div class="toast-stack" id="toastStack"></div>
   </div>
 
   <div class="infobar" id="infobar" hidden>
@@ -461,6 +467,7 @@
       <button type="button" id="blockClose" title="关闭">✕</button>
     </div>
     <label class="switch"><input type="checkbox" id="blockEnabled" /><span>启用屏蔽</span></label>
+    <label class="switch"><input type="checkbox" id="dedupeEnabled" /><span>隐藏重复弹幕</span></label>
     <textarea id="blockWords" spellcheck="false" placeholder="一行一个屏蔽词&#10;弹幕内容包含该词即被隐藏"></textarea>
     <div class="block-foot">包含屏蔽词的弹幕将不再显示 · 改动即时生效并自动保存</div>
   </div>
@@ -533,7 +540,6 @@
     <ul class="pl-list" id="plList"></ul>
   </aside>
 </div>
-<div class="toast-stack" id="toastStack"></div>
 
   <div class="settings-mask" id="settingsMask" hidden>
     <div class="settings-modal" role="dialog" aria-label="设置">
@@ -569,12 +575,12 @@
   // 1.2.6：弹幕默认改为 极慢 / 同步速度 / 显示区域 1/4 / 不透明 100%，旧存档按新默认走一次
   var CONFIG_VER = 2;
 
-  /* ---- 应用设置（齿轮页）：只剩画面适配；音轨/字幕全由 mpv 直接处理，没有开关 ---- */
+  /* ---- 应用设置（齿轮页）：画面适配 + 循环方式；音轨/字幕全由 mpv 直接处理，没有开关 ---- */
   var SETTINGS_KEY = 'bplayer_settings';
-  // 5：mpv 内核下「自动转换音轨 / 自动转换字幕」两个开关整体删除，只剩画面适配。
-  // 换档位必须升版本号：旧存档里的 fit 要照旧沿用，其余字段一律回落新默认。
-  var SETTINGS_VER = 5;
-  var appSettings = { fit: 'contain' };
+  // 6：在 mpv 版 v5（只有 fit）上加入循环方式。旧存档的 fit 照旧沿用，
+  // 新增的 loop 没有旧值可读，统一落到默认「列表循环」。
+  var SETTINGS_VER = 6;
+  var appSettings = { fit: 'contain', loop: 'list' };
 
   // 画面适配三档。contain 是唯一不变形的模式，所以是默认值：
   // 以前 `.art-video` 没有任何 object-fit 规则，浏览器初始值就是 fill ——
@@ -591,19 +597,72 @@
     return '适应';
   }
 
+  // 循环方式三档：决定「当前片播完之后去哪」。默认列表循环（末集回到第一集）。
+  var LOOP_MODES = [
+    { value: 'list', label: '列表循环' },
+    { value: 'one', label: '单集循环' },
+    { value: 'shuffle', label: '随机播放' },
+  ];
+  function isLoopMode(v) { return v === 'list' || v === 'one' || v === 'shuffle'; }
+  function loopLabel(v) {
+    for (var i = 0; i < LOOP_MODES.length; i++) if (LOOP_MODES[i].value === v) return LOOP_MODES[i].label;
+    return '列表循环';
+  }
+
+  /* 播完后的去向（纯函数，不碰 DOM / 不读全局状态，所以能离线单测）。
+   * 返回 >= 0 的集序号 = 换到那一集；调用方发现它等于当前集（或拿到 -1）就原地重播。
+   * cur / len 不合法（没有播放列表、当前片不在列表里）一律 -1：这时「列表」只有当前这一部，
+   * 任何一种循环方式都只能是原地重播，不存在「停下」。 */
+  function nextEpisodeIndex(mode, cur, len, rnd) {
+    if (!isLoopMode(mode)) mode = 'list';       // 存档被改坏 / 传了未知档位：按默认走
+    if (!(len > 0) || !(cur >= 0) || cur >= len) return -1;
+    if (mode === 'one') return cur;             // 单集循环：还是这一集
+    if (mode === 'shuffle') {
+      if (len === 1) return cur;                // 只有一集可挑
+      var r = typeof rnd === 'function' ? Number(rnd()) : Math.random();
+      r = r - Math.floor(r);                    // 夹进 [0,1)，NaN / 负数都落到 0
+      if (!(r >= 0) || r >= 1) r = 0;
+      // 在「除当前集以外的 len-1 个」里等概率挑：先在 0..len-2 里取，再跳过当前集的位置
+      var pick = Math.floor(r * (len - 1));
+      if (pick > len - 2) pick = len - 2;
+      if (pick >= cur) pick += 1;
+      return pick;
+    }
+    return (cur + 1) % len;                     // 列表循环：末集回到第一集
+  }
+
+  /* 手动点「下一集」的目标（纯函数，不碰 DOM / 不读全局状态，能离线单测）。
+   * 和播完自动换集不同：用户明确要换集，所以单集循环也照样往下一集走；
+   * 随机播放沿用「除当前集以外」的挑法。没有列表 / 只有一集 / 当前集不在列表里返回 -1。 */
+  function manualNextIndex(mode, cur, len, rnd) {
+    if (!isLoopMode(mode)) mode = 'list';
+    if (!(len > 1) || !(cur >= 0) || cur >= len) return -1;
+    if (mode === 'shuffle') return nextEpisodeIndex('shuffle', cur, len, rnd);
+    return (cur + 1) % len;
+  }
+
+  /* 打开文件夹后立刻自动播哪一集（纯函数，不碰 DOM / 不读全局状态，能离线单测）。
+   * 有剧集就返回 0 —— 从第一集开始，和「点列表第一项」完全一致；
+   * 空目录 / 扫描失败返回 -1，调用方只显示空列表、不进播放态。 */
+  function folderStartIndex(episodes) {
+    return episodes && episodes.length ? 0 : -1;
+  }
+
   function loadAppSettings() {
     try {
       var c = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {};
-      // 5 版只剩 fit；3/4 版存档里的 fit 照旧沿用（其余字段已不存在，一律回新默认）。
-      if (c.ver === 5 || c.ver === 4 || c.ver === 3) {
+      // 6 版：画面适配 + 循环方式都读。3/4/5 版只迁 fit，loop 落到新默认（列表循环）。
+      if (c.ver === SETTINGS_VER || c.ver === 5 || c.ver === 4 || c.ver === 3) {
         if (isFitMode(c.fit)) appSettings.fit = c.fit; // 白名单：存档被改坏就回默认
+        // main 的 v5 已经带 loop；mpv 旧 v5 没有这个字段，校验失败就落到默认「列表循环」。
+        if ((c.ver === SETTINGS_VER || c.ver === 5) && isLoopMode(c.loop)) appSettings.loop = c.loop;
       }
     } catch (e) { /* 配置损坏按默认值 */ }
   }
 
   function saveAppSettings() {
     try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify({ fit: appSettings.fit, ver: SETTINGS_VER }));
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({ fit: appSettings.fit, loop: appSettings.loop, ver: SETTINGS_VER }));
     } catch (e) { /* 忽略持久化失败 */ }
   }
 
@@ -626,14 +685,32 @@
   var danmakuList = [];         // 播放器格式弹幕数组
   var debugQueue = [];          // 插件内部队列引用（调试/验证用）
   var seekFlushTimer = null;    // seek 清屏防抖
+  var danmakuSeekAt = -1;       // 上一次真正补场的落点（防同点重复补场）
+  var danmakuSeekTs = 0;
+  var danmakuTickAt = 0;        // 最近一次 timeupdate 的播放位置（判「是不是真跳」的基准）
 
-  // 跳转后立即清掉旧画面残留弹幕（插件原版会让旧弹幕滚完才消失）。
-  // 防抖 80ms：拖动进度条连续 seek 时只在落点清一次，避免反复全量回收。
+  // 原生 seeking 有两个来源：用户拖进度条（由 art.on('seek') 接住），以及解码跟不上时
+  // 浏览器自己重取数据（位置几乎没动）。只有位置真的跳了才补场，否则会凭空补一屏。
+  function scheduleDanmakuFlushOnSeek() {
+    var now = Number(art && art.currentTime) || 0;
+    if (Math.abs(now - danmakuTickAt) <= 3) return;
+    scheduleDanmakuFlush();
+  }
+
+  // 跳转后清掉旧画面残留弹幕，并把「这一刻本该还在屏上」的弹幕摆到轨迹半路。
+  // 防抖 80ms：拖动进度条连续 seek 时只在落点处理一次；同一落点 1.5s 内不重复补。
   function scheduleDanmakuFlush() {
     clearTimeout(seekFlushTimer);
     seekFlushTimer = setTimeout(function () {
       var p = danmakuPlugin();
-      if (p) p.reset();
+      if (!p || !art) return;
+      var now = Number(art.currentTime) || 0;
+      if (Math.abs(now - danmakuSeekAt) < 1 && Date.now() - danmakuSeekTs < 1500) return;
+      danmakuSeekAt = now;
+      danmakuSeekTs = Date.now();
+      // mpv 版只给插件装一段 ±180s 窗口：落点离当前窗口太远时必须先重装窗口，
+      // 等异步 load 完成后再 seekTo；具体见 danmakuCatchUpOnSeek。
+      danmakuCatchUpOnSeek(p, now);
     }, 80);
   }
 
@@ -1100,6 +1177,8 @@
     mountDensityControl();   // 弹幕密度入口挂在控制栏右列（齿轮左边）
     mountFitControl();       // 画面适配入口，挂在密度按钮左边
     mountStopControl();      // 停止播放，挂在左列最前面（播放按钮左边）
+    mountNextControl();      // 手动下一集，挂在播放/暂停右边
+    mountLoopSetting();      // 循环方式（列表 / 单集 / 随机），挂在齿轮菜单
 
     // 字幕样式：开播先套上存档那套（下发成 mpv 的 sub-* 属性；mpv 属性跨文件保留，
     // 换片时 desktopLoadVideo 会再强制重推一次延时/位置）
@@ -1124,7 +1203,12 @@
     art.on('video:loadedmetadata', syncMpvRect);
     art.on('resize', syncMpvRect);
 
-    art.on('artplayerPluginDanmuku:config', function (opt) { saveConfig(opt); });
+    art.on('control', function (show) { if (show) refreshNextControl(); });
+    art.on('seek', scheduleDanmakuFlush);
+    art.on('artplayerPluginDanmuku:config', function (opt) {
+      saveConfig(opt);
+      reapplyDanmakuIfSpanChanged();
+    });
     art.on('artplayerPluginDanmuku:loaded', function (q) { debugQueue = q; });
     art.on('video:ended', function () { if (window.__BplayerNext) window.__BplayerNext(); });
 
@@ -1132,12 +1216,16 @@
     if (v) {
       v.addEventListener('loadedmetadata', updateVideoInfo);
       v.addEventListener('durationchange', updateVideoInfo);
-      v.addEventListener('timeupdate', updateProgressInfo);
+      v.addEventListener('timeupdate', function () {
+        danmakuTickAt = Number(v.currentTime) || 0;
+        updateProgressInfo();
+      });
+      v.addEventListener('ratechange', reapplyDanmakuIfSpanChanged);
       if (v.readyState >= 1) updateVideoInfo(); // 元数据可能已就绪，防止错过事件
       v.addEventListener('error', function () {
         toast('视频无法播放：浏览器可能不支持该文件的编码（如 MKV / HEVC）', 5000);
       });
-      v.addEventListener('seeking', scheduleDanmakuFlush);
+      v.addEventListener('seeking', scheduleDanmakuFlushOnSeek);
     }
   }
 
@@ -1151,6 +1239,10 @@
   function setVideoFromUrl(url, name, size) {
     if (currentVideoName !== name) danmakuLoadToken++; // 作废仍在解析的旧弹幕任务
     currentVideoName = name;
+    // 换片后旧片的「最近经历过的位置」不能当本次 seeking 的判据，落点去重也必须归零。
+    danmakuSeekAt = -1;
+    danmakuSeekTs = 0;
+    danmakuTickAt = 0;
     // 停止播放时会把整个播放器藏起来（回到空态占位页）；再次开片要复原。
     // 用 display 而不是靠 z-index 盖：Artplayer 的 .art-bottom 是 z-index:60，
     // placeholder 只有 5，硬抬层级会跟播放列表(60)/面板(70)/设置(100) 抢。
@@ -1192,13 +1284,55 @@
   var DANMAKU_RELOAD_STEP = 150;
   var danmakuWindowAnchor = -99999;
   var danmakuWindowTimer = null;
+  var danmakuWindowGen = 0;      // 窗口重装代际：晚到的旧 load 不能补旧落点
+  var danmakuAppliedSpan = -1;
+  var applyingDanmaku = false;
 
-  function danmakuWindowSlice(t) {
+  function danmakuKey(text) {
+    return String(text == null ? '' : text).replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  // 同一个屏幕上同文弹幕只留第一条：只和「上一条保留的同文弹幕」比时间差。
+  // 不同文之间互不影响；超过同屏时长（上一条已经飞走）后允许再次出现。
+  function dedupeOnScreen(list, seconds) {
+    if (!blockState.dedupe || !(seconds > 0)) return list;
+    var out = [];
+    var last = Object.create(null);   // 每种文本各自记「上一条保留的」时间
+    for (var i = 0; i < list.length; i++) {
+      var d = list[i];
+      var key = danmakuKey(d ? d.text : null);
+      var t = d ? Number(d.time) : -Infinity;
+      if (key in last && t - last[key] < seconds) continue;
+      out.push(d);
+      last[key] = t;
+    }
+    return out;
+  }
+
+  // 一条弹幕在屏上待多久（秒）：插件速度；开了「同步视频速度」再按播放倍速折算。
+  function danmakuOnScreenSeconds() {
+    var p = danmakuPlugin();
+    if (!p || !p.option) return 20;
+    var speed = Number(p.option.speed);
+    if (!(speed > 0)) return 20;
+    var rate = art && Number(art.playbackRate);
+    if (p.option.synchronousPlayback && rate > 0) speed = speed / rate;
+    return speed;
+  }
+
+  // 全片口径唯一入口：屏蔽 → 同屏去重 → 密度抽样。面板统计、队列注入都走这里。
+  function danmakuQueue() {
+    return densityFilter(dedupeOnScreen(filterDanmaku(danmakuList), danmakuOnScreenSeconds()));
+  }
+
+  // 插件只装 ±180s 窗口：从全片队列里切出来，跨窗口边界的同文去重仍以全片为准。
+  function danmakuWindowQueue(t) {
     var lo = t - DANMAKU_HALF_WINDOW;
     var hi = t + DANMAKU_HALF_WINDOW;
     var out = [];
-    for (var i = 0; i < danmakuList.length; i++) {
-      var d = danmakuList[i];
+    var queue = danmakuQueue();
+    for (var i = 0; i < queue.length; i++) {
+      var d = queue[i];
       if (d && d.time >= lo && d.time <= hi) out.push(d);
     }
     return out;
@@ -1210,6 +1344,31 @@
       danmakuWindowTimer = null;
     }
     danmakuWindowAnchor = -99999;
+    danmakuWindowGen++;
+  }
+
+  /* 重装当前弹幕窗口；onLoaded 在 p.load() 真正完成且仍是同一次重装时调用。
+   * 插件 load() 是异步逐条 emit，跳到窗口外时必须等它填完队列才能 seekTo 补场。 */
+  function danmakuLoadWindow(t, onLoaded) {
+    var p = danmakuPlugin();
+    if (!p || !art) return;
+    var gen = ++danmakuWindowGen;
+    danmakuWindowAnchor = t;
+    danmakuAppliedSpan = danmakuOnScreenSeconds();
+    applyingDanmaku = true;
+    var loading;
+    try {
+      p.config({ danmuku: danmakuWindowQueue(t) });
+      loading = p.load();
+    } catch (e) {
+      applyingDanmaku = false;
+      return;
+    }
+    applyingDanmaku = false;
+    Promise.resolve(loading).then(function () {
+      if (gen !== danmakuWindowGen || danmakuPlugin() !== p || !art) return;
+      if (typeof onLoaded === 'function') onLoaded();
+    }).catch(function () {});
   }
 
   function startDanmakuWindowScroll() {
@@ -1219,9 +1378,7 @@
       if (!p || !art || !danmakuList.length) return;
       var t = art.currentTime || 0;
       if (Math.abs(t - danmakuWindowAnchor) < DANMAKU_RELOAD_STEP) return;
-      danmakuWindowAnchor = t;
-      p.config({ danmuku: densityFilter(filterDanmaku(danmakuWindowSlice(t))) });
-      p.load();
+      danmakuLoadWindow(t, null);
     }, 5000);
   }
 
@@ -1230,10 +1387,35 @@
     if (p) {
       // 插件装载队列只读 option.danmuku（插件原始拼写，没有 danmaku 别名）。
       var t = (art && art.currentTime) || 0;
-      danmakuWindowAnchor = t;
-      p.config({ danmuku: densityFilter(filterDanmaku(danmakuWindowSlice(t))) });
-      p.load();
+      danmakuLoadWindow(t, null);
       startDanmakuWindowScroll();
+    }
+  }
+
+  // 播放速度 / 「同步视频速度」开关 / 倍速变化后，同屏去重窗口跟着变：只在真的变了时重装。
+  function reapplyDanmakuIfSpanChanged() {
+    if (applyingDanmaku) return;   // p.config() 同步发出的 config 事件，防自触发成死循环
+    var span = danmakuOnScreenSeconds();
+    if (Math.abs(span - danmakuAppliedSpan) < 0.0001) return;
+    applyDanmaku();
+  }
+
+  /* 跳播补场（mpv 窗口版）：
+   * 落点在当前 ±180s 窗口内 → 直接让插件把该时刻本应在屏上的弹幕摆到半路；
+   * 落点在窗口外 → 先按新落点重装窗口，等异步 p.load() 完成后再 seekTo。
+   * 请求序号校验保证用户连续拖动时，晚到的旧加载不会拿旧落点覆盖新画面。 */
+  function danmakuCatchUpOnSeek(p, now) {
+    if (!p || !art) return;
+    function land() {
+      var at = Number(art && art.currentTime) || 0;
+      if (Math.abs(at - now) >= 1) return;   // 加载期间又跳走了，不在旧落点补
+      if (typeof p.seekTo === 'function') p.seekTo(at);
+      else if (typeof p.reset === 'function') p.reset();
+    }
+    if (Math.abs(now - danmakuWindowAnchor) >= DANMAKU_HALF_WINDOW) {
+      danmakuLoadWindow(now, land);
+    } else {
+      land();
     }
   }
 
@@ -1248,10 +1430,9 @@
     $('infobar').hidden = false;
     $('infoCount').textContent = list.length.toLocaleString() + ' 条';
     $('infoParse').textContent = ms + ' ms';
-    // 自动配对和手动加载合并成一条提示：以前「已自动加载同名弹幕」和「已装载 N 条」
-    // 前后脚各弹一次，一次开片就多占一格，看着像发生了两件事。
-    if (auto) toast('已自动加载同名弹幕 · ' + list.length.toLocaleString() + ' 条');
-    else toast('已装载 ' + list.length.toLocaleString() + ' 条弹幕');
+    // 自动配对不弹提示：每切一集都弹一条只是遮挡画面，条数在右上角芯片和底部信息栏一直可见。
+    // 只有用户手动拖入 / 选择弹幕才给一条反馈。
+    if (!auto) toast('已装载 ' + list.length.toLocaleString() + ' 条弹幕');
   }
 
   /* 弹幕解析任务代际：切换视频/清空后，过期解析结果直接丢弃。
@@ -1306,7 +1487,9 @@
    * danmakuList 始终保存未过滤的全量弹幕，换词库后无需重新解析文件。
    * ------------------------------------------------------------------ */
   var BLOCK_KEY = 'bplayer_block_config';
-  var blockState = { enabled: false, words: '' };
+  // v2：增加「同屏重复弹幕只留第一条」；旧存档没有版本号时取新默认 true。
+  var BLOCK_VER = 2;
+  var blockState = { enabled: false, words: '', dedupe: true };
   var blockWordsCache = null;   // 去重后的小写词数组，词库变动后置空重建
   var blockInputTimer = null;
 
@@ -1316,12 +1499,17 @@
       if (c) {
         blockState.enabled = !!c.enabled;
         blockState.words = String(c.words || '');
+        if (c.ver === BLOCK_VER && typeof c.dedupe === 'boolean') blockState.dedupe = c.dedupe;
       }
     } catch (e) { /* 损坏的配置按默认关闭处理 */ }
   }
 
   function saveBlockConfig() {
-    try { localStorage.setItem(BLOCK_KEY, JSON.stringify(blockState)); } catch (e) { /* 忽略持久化失败 */ }
+    try {
+      localStorage.setItem(BLOCK_KEY, JSON.stringify({
+        enabled: blockState.enabled, words: blockState.words, dedupe: blockState.dedupe, ver: BLOCK_VER
+      }));
+    } catch (e) { /* 忽略持久化失败 */ }
   }
 
   function blockWords() {
@@ -1378,6 +1566,7 @@
       panel.hidden = !opening;
       if (opening) {
         $('blockEnabled').checked = blockState.enabled;
+        $('dedupeEnabled').checked = blockState.dedupe;
         $('blockWords').value = blockState.words;
         updateBlockMeta();
       }
@@ -1385,6 +1574,10 @@
     $('blockClose').addEventListener('click', function () { panel.hidden = true; });
     $('blockEnabled').addEventListener('change', function () {
       blockState.enabled = this.checked;
+      applyBlockSettings();
+    });
+    $('dedupeEnabled').addEventListener('change', function () {
+      blockState.dedupe = this.checked;
       applyBlockSettings();
     });
     $('blockWords').addEventListener('input', function () {
@@ -1484,7 +1677,7 @@
     var total = danmakuList.length;
     var limit = densityState.limit;
     if (!total) return;
-    var kept = limit ? densityFilter(filterDanmaku(danmakuList)).length : total;
+    var kept = danmakuQueue().length;
     $('densityStat').textContent =
       '全片 ' + total.toLocaleString() + ' 条 → 保留 ' + kept.toLocaleString() + ' 条' +
       (limit ? ' · 同屏约 ' + Math.round(limit * currentSpeedSeconds()) + ' 条' : '');
@@ -1847,6 +2040,77 @@ var mpvDragTimer = null;
     box.insertBefore(btn, box.firstChild);
   }
 
+  // ---- 手动「下一集」：控制栏左组，播放/暂停右边 ----
+  // 和停止按钮一样用原生 .art-control 插入，显隐/点击区跟自带控件一致。
+  // 列表只有一集、或者当前片不在列表里（直接打开单个文件）时置灰：点了不动作，
+  // 也不会照样触发播放/暂停。
+  var NEXT_ICON = '<svg class="art-icon" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<path d="M5 6l9 6-9 6z" fill="currentColor"/>' +
+    '<rect x="16.5" y="5.5" width="2.5" height="13" rx="1.25" fill="currentColor"/></svg>';
+
+  function refreshNextControl() {
+    var btn = $('ctlNext');
+    if (!btn) return;
+    var state = window.__BplayerNextState ? window.__BplayerNextState() : null;
+    var enabled = !!(state && state.available);
+    btn.classList.toggle('is-disabled', !enabled);
+    btn.setAttribute('aria-disabled', enabled ? 'false' : 'true');
+  }
+  window.__bplayerRefreshNext = refreshNextControl;
+
+  function mountNextControl() {
+    if ($('ctlNext')) return;
+    var box = (art && art.template && art.template.$controlsLeft) ||
+              document.querySelector('#player .art-controls-left');
+    if (!box) return;
+    var btn = document.createElement('div');
+    btn.className = 'art-control art-control-next';
+    btn.id = 'ctlNext';
+    btn.title = '下一集';
+    btn.setAttribute('role', 'button');
+    btn.setAttribute('aria-label', '下一集');
+    btn.innerHTML = NEXT_ICON;
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();   // 别让点击穿到播放器触发暂停
+      if (btn.classList.contains('is-disabled')) return;
+      if (window.__BplayerNextEpisode) window.__BplayerNextEpisode();
+    });
+    var play = box.querySelector('.art-control-playAndPause');
+    if (play && play.nextSibling) box.insertBefore(btn, play.nextSibling);
+    else box.appendChild(btn);
+    refreshNextControl();
+  }
+
+  // ---- 循环方式：挂进 Artplayer 自带的齿轮菜单（控制栏右下角那个 ⚙） ----
+  // 齿轮面板的条目只有两个来源：option.playbackRate / aspectRatio / flip / subtitleOffset
+  // 生成的内置项，和 option.settings / art.setting.add() 传进去的自定义项。
+  // 自己在控制栏塞一个按钮不会让它出现在齿轮里 —— 要进齿轮必须走 add()。
+  var LOOP_ICON = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<polyline points="17 1 21 5 17 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<path d="M3 11V9a4 4 0 0 1 4-4h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<polyline points="7 23 3 19 7 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<path d="M21 13v2a4 4 0 0 1-4 4H3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function mountLoopSetting() {
+    if (!art || !art.setting) return;
+    art.setting.add({
+      width: art.constructor.SETTING_ITEM_WIDTH,
+      name: 'loop',
+      html: '循环方式',
+      icon: LOOP_ICON,
+      tooltip: loopLabel(appSettings.loop),   // 右侧显示当前档位，和「播放速度 / 正常」同一种样式
+      selector: LOOP_MODES.map(function (m) {
+        return { name: 'loop-' + m.value, value: m.value, html: m.label, default: m.value === appSettings.loop };
+      }),
+      // onSelect 挂在父项上：叶子被点时 Artplayer 先把父项 tooltip 设成叶子文案，再用这里的返回值覆盖
+      onSelect: function (item) {
+        appSettings.loop = item.value;
+        saveAppSettings();
+        return item.html;
+      }
+    });
+  }
+
   /* ---- 字幕样式（字号 / 颜色 / 描边 / 位置）与延时 ----
    * 字号 32/38/44（默认 32）、颜色 白/黄/青（默认白）、描边默认关、
    * 位置两选（默认画面内底部）、延时 ±10.0s（负数=字幕更早，换片归零）。
@@ -2124,6 +2388,7 @@ var mpvDragTimer = null;
         ul.appendChild(li);
       });
       $('plCount').textContent = playlist.length ? playlist.length + ' 集' : '';
+      refreshNextControl();   // 列表/当前集变化后同步「下一集」可用性
     }
 
     async function loadPlaylist(dir, open) {
@@ -2138,6 +2403,17 @@ var mpvDragTimer = null;
       $('plTitle').textContent = '📂 ' + scan.label;
       renderPlaylist();
       if (open) $('playlist').classList.add('open');
+      return scan;
+    }
+
+    // 打开文件夹后立刻进播放态：先扫出剧集列表（右侧照旧滑出），再从第一集开始播。
+    // 空目录只显示列表、不进播放；扫描被更新的操作取代（loadPlaylist 返回 null）时整段作废。
+    async function openFolderAndPlay(dir) {
+      var scan = await loadPlaylist(dir, true);
+      if (!scan) return null;
+      var start = folderStartIndex(scan.episodes);
+      if (start < 0) return scan;
+      await desktopLoadVideo(scan.episodes[start].path, null, start);
       return scan;
     }
 
@@ -2818,22 +3094,18 @@ var mpvDragTimer = null;
         if (seq !== videoLoadSeq) return 0; // 已换片，丢弃
         if (normPath(currentVideoPath) !== normPath(path)) return 0; // 已换片，丢弃；下面的 toast / clearDanmaku 也不能执行
         // B4：pair_danmaku 要读盘（网络盘可达数秒），这期间用户可能已经手动拖入弹幕。
-        // 晚到的自动结果直接丢弃：不清空他挂的内容、不弹「已自动加载同名弹幕」。
+        // 晚到的自动结果直接丢弃：不清空他挂的内容。
         if (danmakuManual) return seq;
-        if (pair) {
-          // 同名配对只有这一个结果（xml 优先于 json），文件名没有辨识价值；
-          // 「自动加载」和「装载条数」并成一条，别再各弹一次。
-          desktopLoadDanmaku(pair.name, pair.text, true);
-        } else {
-          clearDanmaku();
-          // 不写片名：用户刚打开的就是这部片，名字又长，写出来只会把提示撑成两行
-          toast('当前目录下找不到同名弹幕文件（xml / json）', 4200);
-        }
+        // 自动配对不弹提示（没配到也不弹「找不到同名弹幕」）：每切一集都弹只是遮挡画面。
+        if (pair) desktopLoadDanmaku(pair.name, pair.text, true);
+        else clearDanmaku();
       }
       return seq;
     }
     window.__BplayerDesktop = {
       loadVideo: desktopLoadVideo,
+      // 打开文件夹调试入口：DevTools 里 `__BplayerDesktop.openFolder('D:/剧集')` 走完整流程（扫列表 + 从第一集开播）
+      openFolder: openFolderAndPlay,
       // 拖入字幕的入口（拖放回调与外部调试共用）
       addSubtitle: addDroppedSubtitle,
     };
@@ -2851,8 +3123,7 @@ var mpvDragTimer = null;
       try { d = await invoke('pick_folder'); } catch (e) { toast('选择文件夹失败：' + clipName(String(e), 40), 7000); return; }
       if (!d) return;
       try {
-        var scan = await loadPlaylist(d, true);
-        if (scan) toast('已加载播放列表 · ' + playlist.length + ' 集'); // 被更新的扫描取代时 scan 为 null
+        await openFolderAndPlay(d);   // 扫完立刻从第一集开播；不弹「已加载播放列表」，集数在侧栏一直可见
       } catch (e) {
         // scan_folder 失败（权限不足 / 网络盘断连 / 路径过长）以前会静默变成 unhandled rejection
         toast('读取文件夹失败：' + clipName(String(e), 40), 8000);
@@ -2963,12 +3234,44 @@ var mpvDragTimer = null;
     }
     bindSubtitleStylePanel();
 
-    // 播完自动下一集
+    // 播完之后按循环方式决定去向（列表循环 / 单集循环 / 随机播放）。
+    // 以前这里只在「还有下一集」时切集，否则什么都不做（播完最后一集就停）。
+    // 现在任何一种循环方式都不能悄悄停住：换过去还是当前这一集（单集循环、列表只有一集）、
+    // 或者根本没有播放列表，都原地重播。
+    function replayCurrent() {
+      if (!art || !art.video) return;
+      try { art.currentTime = 0; } catch (e) { }
+      try { Promise.resolve(art.play()).catch(function () { }); } catch (e) { }
+    }
+
     window.__BplayerNext = function () {
-      if (currentEpIndex >= 0 && currentEpIndex + 1 < playlist.length) {
-        toast('自动播放下一集：' + clipName(playlist[currentEpIndex + 1].name));
-        desktopLoadVideo(playlist[currentEpIndex + 1].path, null, currentEpIndex + 1);
-      }
+      if (!currentVideoPath) return;
+      var next = nextEpisodeIndex(appSettings.loop, currentEpIndex, playlist.length, Math.random);
+      var ep = next >= 0 ? playlist[next] : null;
+      if (!ep || next === currentEpIndex) { replayCurrent(); return; }
+      // 自动换集不弹提示：画面自己就换了，片名在信息栏里，弹出来只是遮挡画面。
+      // 换集失败（文件被删 / 网络盘断连）不能变成 unhandled rejection：
+      // 那样用户只会看到画面停住、没有任何提示。
+      Promise.resolve(desktopLoadVideo(ep.path, null, next)).catch(function (e) {
+        toast('切换失败：' + clipName(String(e), 40), 7000);
+      });
+    };
+
+    // 控制栏「下一集」按钮：只在真的还有别的剧集时可用（列表 > 1 且当前集在列表里）。
+    // 与播完自动换集分开：手动点「下一集」在单集循环下也要真的换片，随机播放照旧乱序。
+    window.__BplayerNextState = function () {
+      return { available: playlist.length > 1 && currentEpIndex >= 0 && currentEpIndex < playlist.length };
+    };
+    window.__BplayerNextEpisode = function () {
+      if (!currentVideoPath) return false;
+      var next = manualNextIndex(appSettings.loop, currentEpIndex, playlist.length, Math.random);
+      if (next < 0) return false;
+      var ep = playlist[next];
+      if (!ep) return false;
+      Promise.resolve(desktopLoadVideo(ep.path, null, next)).catch(function (e) {
+        toast('切换失败：' + clipName(String(e), 40), 7000);
+      });
+      return true;
     };
 
     // 拖拽：Tauri 给真实路径（文件夹=播放列表；视频=零授权配对）
@@ -2989,8 +3292,15 @@ var mpvDragTimer = null;
       if (drop !== dropSeq || dropVideoSeq !== videoLoadSeq) return; // 已有更新的操作，本次作废
       if (st.kind === 'dir') {
         var scan = await loadPlaylist(paths[0], true);
-        if (!scan || drop !== dropSeq || dropVideoSeq !== videoLoadSeq) return;
-        toast('已加载播放列表「' + scan.label + '」· ' + playlist.length + ' 集');
+        // 扫完立刻从第一集开播（右侧列表照旧滑出）。拖放期间又拖了别的，本次整段作废。
+        if (scan && drop === dropSeq && dropVideoSeq === videoLoadSeq) {
+          var start = folderStartIndex(scan.episodes);
+          if (start >= 0) {
+            Promise.resolve(desktopLoadVideo(scan.episodes[start].path, null, start)).catch(function (e) {
+              toast('打开文件夹失败：' + clipName(String(e), 40), 7000);
+            });
+          }
+        }
         return;
       }
       var video = null, dan = null, sub = null;
@@ -3099,10 +3409,12 @@ var mpvDragTimer = null;
     get art() { return art; },
     get danmaku() { return danmakuList; },
     get queue() { return debugQueue; },
-    get block() { return { enabled: blockState.enabled, words: blockWords().length }; },
-    get density() { return { limit: densityState.limit, kept: densityFilter(filterDanmaku(danmakuList)).length }; },
+    get block() { return { enabled: blockState.enabled, words: blockWords().length, dedupe: blockState.dedupe }; },
+    get density() { return { limit: densityState.limit, kept: danmakuQueue().length }; },
     get diag() { return window.__bplayerDiag || []; },
     get filter() { return filterDanmaku; },
+    get dedupe() { return dedupeOnScreen; },
+    get dedupeSpan() { return danmakuOnScreenSeconds(); },
     // 字幕样式/延时诊断：DevTools 里直接看运行时状态（面板控件的 DOM 值不等于运行时值）
     get subtitle() { return { style: subStyle, delayMs: subDelayMs }; }
   };

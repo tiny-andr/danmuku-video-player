@@ -160,26 +160,25 @@ set_autostart(enable) -> Result<bool, String>
 
 ### 3.8 前端总览：单文件 IIFE 的结构
 
-`src/index.html` 约 **2900 行**（P3 删掉旧链路后），**CSS 与 JS 全部内联、无构建步骤**、ES5 风格大 IIFE。播放内核是 mpv：`src/native-player.js` 负责接线（`window.DesktopNativePlayer` / `window.DesktopMpv`），`src/native-timeline.js` 是假 `<video>` 垫片（时间轴/事件自己发）。
+`src/index.html` 约 **3424 行**（对齐 main 的循环/下一集/去重/跳播之后），**CSS 与 JS 全部内联、无构建步骤**、ES5 风格大 IIFE。播放内核是 mpv：`src/native-player.js` 负责接线（`window.DesktopNativePlayer` / `window.DesktopMpv`），`src/native-timeline.js` 是假 `<video>` 垫片（时间轴/事件自己发）。
 
 分区（行号为大致边界，改动时按注释找）：
 
 | 行段 | 分区 |
 |---|---|
-| ~530–1110 | 状态与工具（`appSettings`、`$()`、`toast()`、`invoke` 包装）、播放器装配 `createPlayer` |
-| ~1110–1420 | 弹幕工具 / 断点续播纯函数 / 信息栏 |
-| ~1420–1630 | 画面适配 `applyFitMode` / `videoPictureBox` / `applyMpvFit`（mpv 宿主窗口矩形） |
-| ~1650 | 停止播放入口转发（`stopPlaybackRef`） |
-| ~1690–1830 | 字幕样式的存档/校验 + `pushMpvSubtitleStyle`（下发 mpv 的 `sub-*` 属性） |
-| ~2030–2380 | mpv 轨道菜单：`refreshMpvMenus` / 音轨菜单 / 字幕菜单 / 拖入字幕登记 |
-| ~2480 | 停止播放（回空态） |
-| ~2550 | 换片 `desktopLoadVideo` |
-| ~2700+ | 设置页、命令行/文件关联、`onTracks` 订阅 |
+| ~530–1130 | 状态与工具（`appSettings` / 设置与循环纯函数、`$()`、`toast()`、`invoke` 包装） |
+| ~1130–1530 | `createPlayer` / 弹幕工具（全片队列、去重、窗口、跳播补场）/ 断点续播纯函数 |
+| ~1530–1980 | 全屏桥 `installMpvFullscreen` / 画面适配 `syncMpvRect` / `applyMpvFit` |
+| ~1990–2140 | 控制栏：画面适配 / 停止 / 下一集 / 循环方式设置项 |
+| ~2140–2330 | 字幕样式存档 + `pushMpvSubtitleStyle` / 密度控制 |
+| ~2350–2600 | `initDesktop`（列表、打开文件夹自动开播、换片 `desktopLoadVideo`）/ mpv 轨道菜单 |
+| ~2930 | 停止播放（回空态） |
+| ~3130+ | 设置页、字幕面板、拖放、命令行/文件关联、自动下一集/重播、`onTracks` 订阅 |
 
 主要运行时状态：
 
 ```js
-var appSettings   = { fit: 'contain' };   // 齿轮页：只剩画面适配
+var appSettings   = { fit: 'contain', loop: 'list' }; // 画面适配 + 循环方式（存档 VER 6）
 var art           = null;                 // Artplayer 实例
 var danmakuList   = [];                   // 播放器格式的弹幕数组
 var mpvMode       = !!mpvLayer();         // 有接线层才走 mpv 通路
@@ -197,14 +196,18 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 - **播放内核是 mpv**：`createPlayer` 在构造 Artplayer 之前先 `mpv.attach()`，用垫片（假 `<video>`）顶替模板里的真元素（`option.proxy`），时间轴/媒体事件全由 `native-timeline.js` 伪造 —— 弹幕插件与进度条零改动。
 - **不再用 asset 协议喂 `<video>`，也不再设 `crossOrigin` / WebAudio 隔离**：P3 已把「Chromium 解码 + 音频隔离/转码」整条链路删除，音轨全部由 mpv 直接解码输出（mpv 只有一路音频，不存在双声）。
 - 打开单个文件：`pick_video` → `fs_stat`（判 `file` / `dir` / `missing`）→ `desktopLoadVideo` → `mpvOpenVideoAsync`（`DesktopNativePlayer.open` + 复位黏性 `sid`）→ `setVideoFromUrl`（只作为垫片换源信号）→ `mpvEnterPlayback`（显示宿主子窗口并对齐矩形）→ `refreshTracks()`（按 track-list 建菜单）。
-- 打开文件夹：`scan_folder` 产出剧集列表（`Episode { path, name, hasDanmaku }`），按自然序排列，双击切集走**同源换集**路径（不重建播放器）。
+- 打开文件夹：`scan_folder` 产出剧集列表（`Episode { path, name, hasDanmaku }`），按自然序排列；「打开文件夹」走 `openFolderAndPlay(dir)`，拖入目录走同一套 `scan → folderStartIndex → desktopLoadVideo` 流程并各自保留拖放/换片代际守卫 —— 扫完立刻从第一集开播（`folderStartIndex`：有剧集返回 0，空/坏数据返回 -1 只弹列表不播），双击切集走**同源换集**路径（不重建播放器）。
 - 拖放：拖入视频 = 打开；拖入字幕 = 登记进字幕菜单并立即挂载（`addDroppedSubtitle` → `mountMpvSubtitle`）；拖入弹幕 XML/JSON = 登记并应用。
 - 换片不再需要取消后台转码任务（P3 之后没有转码任务）；只需 `mpvOpenVideoAsync` + `pushMpvSubtitleStyle(true)`（延时/位置跨文件重推）+ `applyMpvFit()`。
 - **全屏**：`createPlayer` 在 mpv 模式下调用 `installMpvFullscreen()` 拦截标准 Fullscreen API。`Element.prototype.requestFullscreen` 改走 `window_set_fullscreen(true)`，`Document.prototype.exitFullscreen` 改走 `false`，并用假 `document.fullscreenElement` 驱动 Artplayer/screenfull 的 `fullscreenchange` 状态；`body.bplayer-native-fs` 期间藏 `.toolbar`/`.infobar`、把 `.stage` 固定为 `100vw×100vh`；Esc 由前端捕获后调 `exitFullscreen`（原生窗口不会自动退）。不要改回浏览器原生全屏，也不要移动 Artplayer 的 DOM。
 
 ### 3.10 弹幕
 
-（不变）源格式 B 站 XML / JSON，统一解析成 `danmakuList` 交给 `artplayer-plugin-danmuku`；配对规则在 Rust `pair_danmaku`（xml 优先、忽略大小写、64 MB 上限）；`danmakuManual` 令牌只有**非空的手动选择**才置位。
+- 源格式 B 站 XML / JSON，解析成全量 `danmakuList`；配对规则在 Rust `pair_danmaku`（xml 优先、忽略大小写、64 MB 上限）；`danmakuManual` 令牌只有**非空的手动选择**才置位。自动配对不弹 toast，手动装载才提示；没有同名弹幕时静默。
+- **装进插件的队列只有一条路**：`danmakuQueue()` = `densityFilter(dedupeOnScreen(filterDanmaku(danmakuList), danmakuOnScreenSeconds()))`（屏蔽 → 同屏去重 → 密度抽样）。`applyDanmaku()`、密度面板的「保留 N 条」统计、`window.Bplayer.density.kept` 全走它，**不要在别处再拼一次 `densityFilter(filterDanmaku(...))`**。
+- **全片队列按时间窗口注入**：`danmakuWindowSlice` 只把 `[t-180s, t+180s]` 交给插件，播放中每 150 秒滚窗重载（`load()` 完成后再补跳播）；`danmakuWindowGen` 防止晚到的旧窗口重载把旧落点补到新位置。全量 `danmakuList` 不截断。
+- **隐藏同屏重复弹幕**（默认开，勾选项在「🚫 弹幕屏蔽」浮窗里，跟词库存同一个 `bplayer_block_config`，带 `BLOCK_VER = 2`）：`dedupeOnScreen(list, seconds)` 按时间顺序扫，同一 `danmakuKey()`（压空白 + 忽略大小写，不碰标点）距上一条保留项 < `seconds` 才丢；`danmakuOnScreenSeconds()` 取插件 `option.speed`（同步倍速时再除以播放倍速）。速度档位或倍速变化（config / `ratechange`）经 `reapplyDanmakuIfSpanChanged()` 只在窗口真的变了才重装，`applyingDanmaku` 挡住自我触发。
+- **跳播补场**：插件新增 `p.seekTo(t)`（`src/vendor/artplayer-plugin-danmuku.js`）把应还在屏上的条目直接放进 `states.ready` 并打 `$skipAt/$skipFrac/$skipRest`，放出时 `refit()` 按当前时间重算、`roll()` 两步赋值。触发有两条：`art.on('seek')` 直接受理；原生 `seeking` 经 `scheduleDanmakuFlushOnSeek()` 只在位置相对最近 `timeupdate` 超出 3 秒时当跳播。`scheduleDanmakuFlush()` 同一落点 1.5 秒内只处理一次；换片清空基准。mpv 下若恰逢窗口 `load()` 未完成，先记落点，等 load 完成再 `seekTo`；期间又跳/换窗则丢弃旧落点。
 
 ### 3.11 字幕（全部由 mpv 渲染）
 
@@ -245,10 +248,16 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 ### 3.14 断点续播 / 设置 / 命令行打开
 
 - **断点续播**：`bplayer_resume` 存 `{ path, position, duration, updatedAt }` 数组；播放中每 5 秒节流写一次，`ended` 删该条，读取时丢弃 30 天前的记录。
-- **设置页**：`bplayer_settings` **只剩 `fit`**（`SETTINGS_VER = 5`；3/4 版存档里的 `fit` 照旧沿用），改了即存；自启动走 `get_autostart` / `set_autostart`。
+- **设置页 / 循环方式**：`bplayer_settings` 存 `fit` + `loop`（`SETTINGS_VER = 6`，默认 `loop: 'list'`）；兼容 main 的带 loop 的 v5 和 mpv 旧 v5（只有 fit → loop 回落列表）及 v3/v4 的 fit；改了即存；自启动走 `get_autostart` / `set_autostart`。
 - **字幕面板**：`bplayer_subtitle_style`（字号 / 颜色 / 描边 / 位置 / 延时），**只有点「保存」才写**，预览即时生效但不落盘、不跨片。
 - **没有进度胶囊**（音轨转码/字幕抽取都随 P3 删除）。
 - **命令行 / 文件关联**：启动后 `invoke('take_open_file')` 取首次参数；运行中监听 `bplayer://open-file` 事件换片。
+
+### 3.15 循环方式与手动下一集
+
+- 齿轮菜单（Artplayer `art.setting.add()`）里挂「循环方式」，三档 `list`（默认，末集回第一集）/ `one`（单集循环）/ `shuffle`（随机，除当前集候选里挑）；纯函数 `nextEpisodeIndex(mode, cur, len, rnd)` 等见 `LOOP_MODES` 附近。
+- `art.on('video:ended')` → `window.__BplayerNext()`：`nextEpisodeIndex()` 返回 -1、等于当前集或单集循环时 `replayCurrent()`（`art.currentTime = 0; art.play()`，不重载）；否则 `desktopLoadVideo(ep, null, next)` 并接失败 toast。**不要设 `art.loop = true`**（会和这条重播竞争），不要改 native-player 的 `endedSent/eof` 逻辑。
+- 控制栏左侧播放/暂停右边是手动「下一集」按钮 `#ctlNext`（`mountNextControl()`），走 `manualNextIndex()`：**单集循环下手动也真的换下一集**；列表 ≤1 或当前片不在列表时置灰，点击 `stopPropagation` 不穿透。可用性由 `window.__BplayerNextState()` 和 `refreshNextControl()` 算，`renderPlaylist()` 末尾和控制栏 `art.on('control', ...)` 显示时刷新。
 
 ## 4. 构建与验证
 
@@ -275,6 +284,18 @@ cargo test --lib                     # Rust 单测 37 条（都不需要片源�
 
 37 条构成：`lib.rs` 18（文件名规则、自然排序、弹幕配对、64 MB 上限、画面几何参数归一化）、`open_file` 9（argv 解析）、`ipc` 5（消息分类 / 半行切分 / 交错与乱序分发 / 管道路径）、`proc` 2（16 条启动参数、坏参数 spawn 前 Err）、`hostwnd` 2（类名与宽字符串、空句柄）、`blocking` 1。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
 
+前端回归（从 `src/index.html` 抠真函数跑，不启动播放器）：
+
+```powershell
+npm run test:danmaku    # 同屏去重：danmakuKey/dedupeOnScreen/队列顺序
+npm run test:seek       # 跳播补场判据 + 窗口化弹幕 + mpv 窗口 load 竞态
+npm run test:loop       # 循环方式 + 手动下一集 + 设置存档 v5→v6 迁移
+npm run test:next       # 控制栏下一集按钮：挂载、禁用、点击穿透、状态刷新
+npm run test:folder     # 打开文件夹自动开播决策 folderStartIndex
+```
+
+改了 mpv 的 `ended` → 重播/换集路径后，静态测试不够：用短演示片确认 `replayCurrent()`（`currentTime=0; play()`）能再触发一次 `ended`，且上一部片的 EOF 残留不会误触发下一集。
+
 前端那批「从 `index.html` 抠真函数跑」的脚本在 `H:\tmp\bplayer-audit\`（**不入库**，属临时资产，系统清理可能删掉）——**P3 删掉旧链路后，涉及探测/转码/流式/PGS/字幕 blob 的脚本（a2..a10、b1、b4 里的一部分）已随被测函数一起失效，不要再跑**。有效的只剩 `syntax-check.mjs`、`toast-stack-test.mjs`、`b2-fit-mode-test.mjs`（videoPictureBox 部分）、`b3-resume-test.mjs`、`contract-check.mjs`，以及 `mpv-fullscreen-test.mjs`（从 index.html 抠全屏桥函数、用假 DOM/CDP 桩验原生全屏切换、假 `fullscreenElement`、Esc 退出与幂等）。改前端后至少跑 `syntax-check.mjs` + `node --check src/native-player.js`。
 
 ## 5. 硬性约束（都是踩过的坑）
@@ -290,6 +311,10 @@ cargo test --lib                     # Rust 单测 37 条（都不需要片源�
 
 **弹幕队列必须按时间窗口注入，全量喂给插件会每帧扫全片（2026-11-19 真片实测）**：用户拿一部 143 分钟、**61566 条**弹幕的片子（`All.Wishes.Come.True.2026.2160p...mkv`）测出来弹幕"走两步停一步"，而 mpv 画面不掉帧（开/关弹幕时 mpv 8 秒丢帧 24 vs 23，几乎一样）—— 卡的只有 WebView 这层。根因在弹幕插件 `update()`：它每帧遍历自己的 `wait`/`ready`/`emit` 三个状态数组，全量注入时等于每帧扫 61566 条，实测**每帧 JS 5–21ms、rAF 从 165fps 掉到 86fps**。修法是 `applyDanmaku()` 只注入**当前时间窗口**（`danmakuWindowSlice`：`[t-180s, t+180s]`），播放中每 150 秒滚一次窗口重新 `p.load()`，插件内部常驻 2–3 千条。**这不是"截断"**：全量仍留在 `danmakuList` 里，任意时间点都能看到该时段的弹幕（用户明确否决过"按顺序截断前 N 条"的做法 —— 那样只有片头有弹幕）。参考 B 站官方接口同样是分段加载：`x/v2/dm/web/seg.so`，`segment_index` 按 **6 分钟**一包、**每包上限 6000 条**（见 bilibili-API-collect 的 `danmaku_proto.md`），不是把整片弹幕一次下发。滚动 reload 会让屏幕上正在飞的弹幕闪一下，这是窗口化的必然代价，用"2.5 分钟闪一帧"换"每帧卡 10ms"。
 **弹幕卡顿＝垫片时钟只有 4 Hz（2026-11-19 用户实测）**：`DesktopNativeTimeline.create()` 默认 `mode: 'interval'`，`currentTime` 每 250 ms 才跳一次；弹幕插件按它逐帧取时间，表现是「走两步停一步」（老版本用真 `<video>`，时间轴是浏览器逐帧推进的，所以没这问题）。**必须传 `mode: 'raf'` + `pollHz: 4` + `extrapolate: true`**：每帧用「锚点 + 墙钟 × 倍速」外推、250 ms 拉真实值校准。验收判据：连采 60 个 rAF 帧，`currentTime` 变化帧数应 > 55、最大单帧跳变 < 16 ms（修复前是 60 帧里只有 ~4 次变化）。
+
+**同屏去重不能用插件的 `beforeVisible` 钩子做**：`beforeVisible` 返回 false 只是这一帧不显示，条目仍留在 ready 池里每帧重试，前一条飞走后又会晚点冒出来。必须在装进插件前（`dedupeOnScreen`）直接不进队列；`option.filter` 也只判一次、被拒条目仍留 wait 池。去重与窗口化的唯一入口是 `danmakuQueue()`，密度面板统计和真实注入不能各算一遍。
+
+**弹幕跳播的两条触发路径判据不同，别合并**：`art.on('seek')` 只由 Artplayer seek setter 发出（进度条/快捷键/点遮罩/自动续播），可直接受理；原生 `<video> seeking` 在长视频缓冲卡顿时也会发、位置几乎没动，必须经 `scheduleDanmakuFlushOnSeek()` 的「相对最近一次 `timeupdate` 超过 3 秒」判据。程序化赋 `art.currentTime`（断点续播、换源）不发 `seek`，靠原生 seeking 兜住。补场的几何全在插件 `seekTo/refit/roll`，不要在前端 `visible` 回调里改 transform；窗口化后跳播要等 `p.load()` 完成再 `seekTo`，晚到的旧 load 由代际号丢弃。
 
 **全屏弹幕卡顿＝mpv 和透明 WebView2 抢 GPU（2026-12-15 用户实测）**：大分辨率片源全屏、高刷新率显示器下（本机 165 Hz），弹幕采用 CSS transition 走合成线程，等于每秒让透明 WebView2 整窗重合成 165 次；mpv 默认 `lanczos` 缩放 + HDR tone mapping 同时占 3D 引擎约 60%，两者相加超过可用帧预算，rAF 从 6 ms 掉到 27–40 ms，弹幕看起来一顿一顿。排查时先隐藏弹幕 / 暂停 mpv 做对照，并同时看 GPU 引擎计数与 CDP rAF 采样——弹幕时钟和队列长度此时都正常，不要误修回旧问题。`--scale=bicubic` 能把 mpv 3D 从约 61% 降到约 42%，明显缓解；要根治需把弹幕位移从 CSS transition 改为约 60 fps 的 JS 驱动（165 Hz 下的合成测试 0 次掉帧，lanczos 负载也能扛住），不要靠关弹幕或全局降低画质。
 
@@ -323,6 +348,8 @@ cargo test --lib                     # Rust 单测 37 条（都不需要片源�
 **三类存档语义别混**：`bplayer_settings`（齿轮页开关，P3 后只剩 `fit`，改动即存）、`bplayer_subtitle_style`（字幕样式，**只有点「保存」才写**，预览即时生效但不落盘、不跨片）、`bplayer_resume`（播放位置，自动 5 秒节流存、`ended` 删、30 天过期）。新增任何一个存档都要带 `ver` 字段并对字段做白名单回落。`danmakuManual` 令牌：**只有非空的手动选择才置位**，否则自动配对永久失效。
 
 **设置项改默认值**：`localStorage` 里已经存过的旧值会盖住新默认。凡是改默认值，必须同时升 `SETTINGS_VER` / `CONFIG_VER` / `DENSITY_VER` / `SUB_STYLE_VER` 并让旧存档（无版本号）回落到新默认，否则老用户看不到变化。**换了档位集合时，光升版本号还不够**：旧值可能落在新 `<option>` 列表之外，`sel.value = String(旧值)` 会把下拉框置成无选中（面板空白）而样式仍在生效 —— 必须在 `loadSubStyle` 里做显式档位映射（`SUB_SIZE_V1_MAP`，字幕字号 v1→v2 就是这么迁的）。
+
+**循环 / 下一集 / 播完不能静默停住**：自动换集按 `appSettings.loop`（列表末集回第一集、单集重播、随机不挑自己）；手动下一集走 `manualNextIndex()`，单集循环下也必须真的换下一集；没有播放列表或当前片不在列表里时自动路径重播、手动按钮置灰。不要用 `art.loop = true` 或加第二条 `ended` 检测，mpv 的 `ended` 由 native-player 在 `eof` 上升沿合成、换片静默期和 `endedSent` 必须保留。`folderStartIndex()` 空目录返回 -1（只显示列表不播），打开文件夹成功不弹 toast。
 
 **收敛段（done / stop / error）最容易漏，且漏得对称**：2026-11-18 的工程控制论评审扫出 9 处 P0/P1，全部集中在"回路的最后一步"——done 归属确认、stop 的状态复位、error 的收尾。规律是：**同一个受控状态有多条退出路径时，清理往往只写在其中一条上**（ended 复位续播令牌而 stop 不复位；换片清了菜单而停止没清；字幕选择变了而异步回调不校验归属）。加任何"进入"逻辑时，先数一遍这个状态有几条退出路径，再逐条写清理 —— 不对称就是缺陷。
 **声明级 fail-closed ≠ 代码级 fail-closed**：写「绝不静默」这类承诺时，把承诺对应的**每个分支**过一遍（尤其 `if let Some(x)` 无 else 的静默旁路），并配一条单元测试钉住；没测试的承诺通常已经有洞。
