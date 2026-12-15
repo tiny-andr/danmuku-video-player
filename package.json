@@ -11,6 +11,7 @@
     "test:loop": "node tests/loop-mode.mjs",
     "test:next": "node tests/next-control.mjs",
     "test:folder": "node tests/folder-autoplay.mjs",
+    "test:subtitle": "node tests/subtitle-panel.mjs",
     "tauri": "tauri"
   },
   "devDependencies": {

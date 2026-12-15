@@ -268,12 +268,7 @@
   .settings-row input[type=checkbox] {
     accent-color: var(--accent); width: 16px; height: 16px; cursor: pointer;
   }
-  .settings-desc { font-size: 11px; color: var(--muted); line-height: 1.65; padding-left: 24px; }
-  .settings-foot {
-    font-size: 11px; color: var(--muted); line-height: 1.65;
-    border-top: 1px solid var(--line); padding-top: 10px;
-  }
-  /* 版本行：用户报问题时唯一能自报的标识，弱化到不抢上面说明文字的位置 */
+  /* 版本行：用户报问题时唯一能自报的标识，弱化到不抢上面勾选项的位置 */
   .settings-ver {
     font-size: 11px; color: var(--muted); line-height: 1.6;
     margin-top: -6px; opacity: .8;
@@ -341,7 +336,6 @@
     transition: border-color .15s, color .15s;
   }
   .sub-btn:hover { border-color: var(--accent); color: var(--accent); }
-  .sub-btn.primary { border-color: var(--accent); color: var(--accent); }
   /* ---- 断点续播选择条（B3） ----
    * 它是 stage 内部的一条浮条，不是贴边浮窗：续播提示和"当前画面"强相关，
    * 放在画面底部中间才一眼看见；也不进 closeOtherPanels()（那套管的是右侧贴边面板）。
@@ -513,22 +507,14 @@
         <label class="switch"><input type="checkbox" id="subOutline" /><span>开启</span></label>
       </div>
       <div class="sub-row">
-        <span class="sub-label">位置</span>
-        <label class="switch"><input type="radio" name="subPos" id="subPosInside" value="inside" checked /><span>画面内底部</span></label>
-        <label class="switch"><input type="radio" name="subPos" id="subPosBelow" value="below" /><span>画面下方</span></label>
-      </div>
-      <div class="sub-row">
         <span class="sub-label">延时</span>
         <span class="sub-delay-val" id="subDelayValue">0.0s</span>
       </div>
       <input type="range" id="subDelay" min="-10" max="10" step="0.1" value="0" />
       <div class="sub-actions">
-        <button type="button" class="sub-btn primary" id="subSave">保存</button>
         <button type="button" class="sub-btn" id="subReset">重置为默认</button>
       </div>
-      <div class="block-foot">改字号/颜色/描边/位置立即预览当前片 · 字号只对文本字幕生效（PGS 位图不缩放）· 点「保存」才会记住，以后打开的片沿用 · 延时只对当前片有效（负数=字幕更早），换片归零</div>
     </div>
-    <div class="block-foot" id="subtitleFootNote">外挂字幕由 mpv 自动拉起 · 内嵌字幕（含 ASS/PGS）由 mpv 直接渲染 · 选轨立即生效</div>
   </div>
 
   <aside class="playlist" id="playlist" aria-label="剧集播放列表">
@@ -551,10 +537,7 @@
 
       <div class="settings-row">
         <label><input type="checkbox" id="optAutostart" /> 开机自动启动</label>
-        <div class="settings-desc">登录 Windows 后自动打开本播放器。写入当前用户的注册表启动项，取消勾选即移除。</div>
       </div>
-
-      <div class="settings-foot">音轨与字幕都由 mpv 内核直接解码/渲染：所有音轨都能直接切换（不转码），内嵌字幕（含 ASS/PGS）与同目录外挂字幕都能直接选。弹幕仍按同名文件自动加载。</div>
       <div class="settings-ver" id="settingsVer">版本 —</div>
     </div>
   </div>
@@ -651,7 +634,7 @@
   function loadAppSettings() {
     try {
       var c = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {};
-      // 6 版：画面适配 + 循环方式都读。3/4/5 版只迁 fit，loop 落到新默认（列表循环）。
+      // 6 版：画面适配 + 循环方式都读。3/4 版只迁 fit；5 版若带 loop（main）也保留，缺字段落到默认。
       if (c.ver === SETTINGS_VER || c.ver === 5 || c.ver === 4 || c.ver === 3) {
         if (isFitMode(c.fit)) appSettings.fit = c.fit; // 白名单：存档被改坏就回默认
         // main 的 v5 已经带 loop；mpv 旧 v5 没有这个字段，校验失败就落到默认「列表循环」。
@@ -1255,9 +1238,6 @@
     placeholder.classList.add('hide');
     chipVideo.innerHTML = '🎬 <b>' + escapeHtml(name) + '</b>';
     document.title = name + ' · Danmuku Video Player';
-    // 换片：未保存的样式预览不跨片（只有点过「保存」的那套才对以后打开的片生效）。
-    // 延时的归零在 desktopLoadVideo 里做 —— 那里才是"用户换了片"的唯一入口。
-    resetSubtitleStylePreview();
     // 信息栏：立即显示文件大小，时长/分辨率等元数据就绪后补齐
     $('infobar').hidden = false;
     $('infoSize').textContent = size ? fmtBytes(size) : '—';
@@ -1300,9 +1280,10 @@
     var last = Object.create(null);   // 每种文本各自记「上一条保留的」时间
     for (var i = 0; i < list.length; i++) {
       var d = list[i];
-      var key = danmakuKey(d ? d.text : null);
-      var t = d ? Number(d.time) : -Infinity;
-      if (key in last && t - last[key] < seconds) continue;
+      var key = danmakuKey(d && d.text);
+      var t = Number(d && d.time) || 0;
+      var prev = last[key];
+      if (prev !== undefined && t - prev < seconds) continue;
       out.push(d);
       last[key] = t;
     }
@@ -1914,9 +1895,11 @@ var mpvDragTimer = null;
    * 按值去重：拖窗口/resize 每帧都会走到这里，没变就不占 invoke 通道。
    */
   var mpvFitKey = '';
-  /* 本片用户主动关过字幕：自动挂载不许再把它顶回来（换片在 mpvOpenVideoAsync 里复位）。
-   * 必须声明在外层作用域 —— mpvOpenVideoAsync 在 2 空格层，块内声明它会 ReferenceError。 */
+  /* 本片字幕是否已被用户手动接管：关过字幕，或亲手选过/拖入过字幕。
+   * 自动挂载不许再顶回来；两个令牌都必须在换片时复位，且声明在外层作用域
+   * —— mpvOpenVideoAsync 在 2 空格层，块内声明它会 ReferenceError。 */
   var subtitleAutoSuppressed = false;
+  var subtitleManual = false;
   function applyMpvFit() {
     var mpv = window.DesktopMpv || null;
     if (!mpv || !mpvLayer()) return;
@@ -1948,6 +1931,7 @@ var mpvDragTimer = null;
     // 换片复位黏性 sid：上一部手动选的轨号（甚至 sid=no）会一路带到下一部，
     // 不调的表现是「这集明明有字幕却不显示」。必须在 open 之后发（loadfile 之后再写才对新建的轨表生效）。
     subtitleAutoSuppressed = false;  // 新片重新允许自动挂字幕
+    subtitleManual = false;
     if (bridge && bridge.setSidAuto) bridge.setSidAuto();
     return p;
   }
@@ -2111,14 +2095,15 @@ var mpvDragTimer = null;
     });
   }
 
-  /* ---- 字幕样式（字号 / 颜色 / 描边 / 位置）与延时 ----
-   * 字号 32/38/44（默认 32）、颜色 白/黄/青（默认白）、描边默认关、
-   * 位置两选（默认画面内底部）、延时 ±10.0s（负数=字幕更早，换片归零）。
+  /* ---- 字幕样式（字号 / 颜色 / 描边）与延时 ----
+   * 字号 32/38/44（默认 32）、颜色 白/黄/青（默认白）、描边默认关；
+   * 位置固定叠在画面内底部（对齐 main：去掉「画面下方」选项和整行位置选择）、
+   * 延时 ±10.0s（负数=字幕更早，换片归零）。
    * 这些值直接下发成 mpv 的 sub-scale / sub-color / sub-outline-size / sub-pos / sub-delay。
    * 字号只对**文本字幕**生效（libass 渲染）；PGS/VobSub 是位图，mpv 不缩放它，
    * 字号/颜色/描边对位图没有作用 —— 那是片源自带的图形，不是 bug。
-   * 改任一项立即预览当前片；只有点「保存」才写 localStorage 并让以后打开的片沿用
-   * （老用户没保存过就一直是默认值，不会因为一次误拖就永久改了样式）。
+   * 改动即保存：改任一项立即预览当前片并写 localStorage，以后打开的片沿用；
+   * 「重置为默认」同样落盘。对齐 main 后不再有「保存」按钮和未保存预览状态。
    * 延时永不落盘：它和这一部片的时间轴对齐关系强相关，换片必须归零。
    */
   var SUB_STYLE_KEY = 'bplayer_subtitle_style';
@@ -2126,10 +2111,10 @@ var mpvDragTimer = null;
   var SUB_SIZE_STEPS = [32, 38, 44];
   var SUB_COLORS = ['#ffffff', '#ffff00', '#00ffff'];
   var SUB_DELAY_LIMIT = 10000; // ±10.0s
-  var subStyle = { size: 32, color: '#ffffff', outline: false, position: 'inside' };
+  var subStyle = { size: 32, color: '#ffffff', outline: false };
   var subDelayMs = 0;       // 当前片的字幕延时（毫秒，负=更早）；永不持久化
 
-  function defaultSubStyle() { return { size: 32, color: '#ffffff', outline: false, position: 'inside' }; }
+  function defaultSubStyle() { return { size: 32, color: '#ffffff', outline: false }; }
   function isSubSize(v) {
     for (var i = 0; i < SUB_SIZE_STEPS.length; i++) if (SUB_SIZE_STEPS[i] === v) return true;
     return false;
@@ -2138,8 +2123,6 @@ var mpvDragTimer = null;
     for (var i = 0; i < SUB_COLORS.length; i++) if (SUB_COLORS[i] === v) return true;
     return false;
   }
-  function isSubPosition(v) { return v === 'inside' || v === 'below'; }
-
   // v1 → v2 档位迁移（v1 是 16/18/22/26/32，v2 是 32/38/44）。
   // v1 的档位在新列表里只剩 32 能对上，所以一律迁到 32（新档位最小值 = 默认值）；
   // 不往 38/44 迁，是因为旧用户没人主动要过那么大。
@@ -2153,17 +2136,15 @@ var mpvDragTimer = null;
     try {
       var c = JSON.parse(localStorage.getItem(SUB_STYLE_KEY)) || {};
       if (c.ver === 1) {
-        // v1 旧档：字号按档位映射，颜色/描边/位置沿用，坏字段照旧回落默认
+        // v1 旧档：字号按档位映射，颜色/描边沿用，坏字段照旧回落默认
         if (SUB_SIZE_V1_MAP[c.size] !== undefined) out.size = SUB_SIZE_V1_MAP[c.size];
         if (isSubColor(c.color)) out.color = c.color;
-        if (isSubPosition(c.position)) out.position = c.position;
         out.outline = c.outline === true;
         return out;
       }
       if (c.ver !== SUB_STYLE_VER) return out; // 无版本号 / 未来版本：按新默认走一次
       if (isSubSize(c.size)) out.size = c.size;
       if (isSubColor(c.color)) out.color = c.color;
-      if (isSubPosition(c.position)) out.position = c.position;
       out.outline = c.outline === true;
     } catch (e) { /* 存档损坏按默认值 */ }
     return out;
@@ -2174,7 +2155,6 @@ var mpvDragTimer = null;
         size: subStyle.size,
         color: subStyle.color,
         outline: subStyle.outline,
-        position: subStyle.position,
         ver: SUB_STYLE_VER,
       }));
     } catch (e) { /* 忽略持久化失败 */ }
@@ -2202,7 +2182,7 @@ var mpvDragTimer = null;
   var MPV_SUB_COLORS = { '#ffffff': '#FFFFFF', '#ffff00': '#FFFF00', '#00ffff': '#00FFFF' };
   var MPV_IMAGE_SUB_CODECS = /^(hdmv_pgs_subtitle|dvd_subtitle|dvb_subtitle|xsub)$/;
   var mpvStylePushed = { delay: null, scale: null, color: '', border: null, pos: null };
-  var MPV_SUB_POS_INSET = 12; // 「画面内底部」距画面底边的内缩（原 Web 层字幕层用的同一数值）
+  var MPV_SUB_BOTTOM_RATIO = 0.05; // 字幕底边离可见画面底边 = 画面高的 5%（对齐 main 的固定布局）
 
   // 32px 锚定 mpv 默认 sub-scale=1：没动过设置的人观感不变，其余档位按比例放大。
   function mpvSubScale(size) {
@@ -2229,15 +2209,10 @@ var mpvDragTimer = null;
     return !!(t && MPV_IMAGE_SUB_CODECS.test(String(t.codec || '').toLowerCase()));
   }
 
-  // 文本字幕的 sub-pos 百分比。桌面宿主窗口就是「可见画面」，所以：
-  //   画面内底部 = 100 - 12px/窗口高×100（≈98）；画面下方在黑边里，而黑边不在 mpv 窗口内，
-  //   退化为 100（画面底边）。位图由调用方固定给 100。
+  // 文本字幕的 sub-pos 百分比。桌面宿主窗口就是「可见画面」，底边内缩 5% 即 95；
+  // 位置固定，不再给用户「画面下方」选项。位图由调用方固定给 100。
   function mpvSubPosPercent() {
-    var H = mpvRectCss && mpvRectCss.h > 0 ? mpvRectCss.h : 0;
-    if (!H) return 100;
-    var d = subStyle.position === 'below' ? 0 : MPV_SUB_POS_INSET;
-    var pct = 100 - (d / H) * 100;
-    return Math.round(Math.max(0, Math.min(100, pct)) * 100) / 100;
+    return Math.round((1 - MPV_SUB_BOTTOM_RATIO) * 10000) / 100;
   }
 
   function pushMpvSubValue(key, method, value) {
@@ -2287,28 +2262,17 @@ var mpvDragTimer = null;
   }
 
   // 面板控件是 DOM 状态：打开面板 / 换片 / 重置之后必须从运行时状态刷一遍，
-  // 否则滑块和单选显示的是上一次的值（没打开过时读到的只是 HTML 初值）。
+  // 否则滑块和颜色按钮显示的是上一次的值（没打开过时读到的只是 HTML 初值）。
   function refreshSubStyleControls() {
     var sel = $('subSize');
     if (sel) sel.value = String(subStyle.size);
     var outline = $('subOutline');
     if (outline) outline.checked = subStyle.outline === true;
-    var inside = $('subPosInside');
-    if (inside) inside.checked = subStyle.position === 'inside';
-    var below = $('subPosBelow');
-    if (below) below.checked = subStyle.position === 'below';
     var colors = document.querySelectorAll('#subColors .sub-color');
     for (var i = 0; i < colors.length; i++) {
       colors[i].setAttribute('data-on', colors[i].getAttribute('data-color') === subStyle.color ? '1' : '0');
     }
     updateSubDelayLabel();
-  }
-
-  // 换片：未保存的样式预览不跨片（只有点过「保存」的那套才对以后打开的片生效）
-  function resetSubtitleStylePreview() {
-    subStyle = loadSubStyle();
-    applySubtitleStyle();
-    refreshSubStyleControls();
   }
 
   subStyle = loadSubStyle(); // 启动时先把存档里的样式读进来（art 还没建，apply 是安全空操作）
@@ -2513,6 +2477,41 @@ var mpvDragTimer = null;
       return MPV_IMAGE_SUB_CODECS.test(String(codec || '').toLowerCase());
     }
 
+    /**
+     * 未选中任何字幕轨时自动挂哪一条（对齐 main 的 autoMountSubtitle 优先级）：
+     * 外挂（含 --sub-auto=fuzzy 已拉起的同目录字幕）> 内嵌文本 default >
+     * 内嵌位图 default > 唯一一条内嵌文本轨 > 位图兜底 > 不选。
+     * 双 default 时文本必须先于位图，不能按 track-list 顺序让 PGS 抢走 SRT；
+     * 也不能按 mpvSubList[0] 盲选：mpv 常把内嵌轨排在外挂前面。
+     */
+    function pickAutoSubtitle(tracks) {
+      if (!tracks || !tracks.length) return null;
+      var i, t;
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && String(t['external-filename'] || '')) return t;
+      }
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && t.default && !mpvSubIsImageCodec(t.codec)) return t;
+      }
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && t.default) return t;
+      }
+      var textTracks = [];
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && !mpvSubIsImageCodec(t.codec)) textTracks.push(t);
+      }
+      if (textTracks.length === 1) return textTracks[0];
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && mpvSubIsImageCodec(t.codec)) return t;
+      }
+      return null;
+    }
+
     function mpvAudioSelected() {
       for (var i = 0; i < mpvAudioList.length; i++) if (mpvAudioList[i].selected) return mpvAudioList[i];
       return null;
@@ -2559,14 +2558,16 @@ var mpvDragTimer = null;
         if (f) loadedExt[normPath(f)] = t.id;
       });
 
-      var items = [];
-      var subOrdinal = 0;
-      mpvSubList.forEach(function (t) {
-        subOrdinal++;
+      // 菜单顺序对齐 main：外挂字幕排在前面，内嵌轨排在后面。
+      // track-list 里外挂轨可能排在末尾，不能直接按 mpv 返回顺序渲染。
+      var extItems = [];
+      var embItems = [];
+      mpvSubList.forEach(function (t, index) {
+        var subOrdinal = index + 1;
         var file = String(t['external-filename'] || '');
         var external = !!file;
         var label = external ? pathName(file) : (t.title || t.lang || ('字幕' + subOrdinal));
-        items.push({
+        var item = {
           id: 'mpv:' + t.id,
           kind: 'mpv',
           sid: t.id,
@@ -2578,20 +2579,22 @@ var mpvDragTimer = null;
           bitmap: mpvSubIsImageCodec(t.codec),
           default: !!t.default,
           selected: !!t.selected,
-        });
+        };
+        if (external) extItems.push(item); else embItems.push(item);
       });
       droppedSubs.forEach(function (f) {
         var key = normPath(f);
         if (loadedExt[key]) return;
-        var dup = items.some(function (s) { return s.path && normPath(s.path) === key; });
+        var dup = extItems.some(function (s) { return s.path && normPath(s.path) === key; }) ||
+                  embItems.some(function (s) { return s.path && normPath(s.path) === key; });
         if (dup) return;
         var ext = String(f).split('.').pop().toLowerCase();
-        items.push({
+        extItems.push({
           id: 'mpvfile:' + f, kind: 'mpvFile', name: pathName(f), path: f, dropped: true,
           type: ext === 'ass' || ext === 'ssa' ? 'ass' : (ext === 'vtt' ? 'vtt' : 'srt'),
         });
       });
-      subItems = items;
+      subItems = extItems.concat(embItems);
 
       // 高亮：mpv 的 selected 是唯一真相。刚点了尚未进 track-list 的外挂文件时，
       // mountedSubId 会先停在 'mpvfile:...'，等 track-list 刷新后迁到新 sid 上。
@@ -2608,21 +2611,24 @@ var mpvDragTimer = null;
         if (loadedExt[want]) mountedSubId = 'mpv:' + loadedExt[want];
       }
 
-      /* 内嵌字幕自动挂：mpv 只在容器把某条轨标成 default 时才自动选，
-       * 大量 MKV 一条都不标，结果「打开片子画面有、字幕没有」。旧 Web 层是按
-       * 「default > 唯一内嵌文本轨」自动挂的，这里补回同一行为：没选中、用户没手动
-       * 关过、且有字幕轨 → 选 default（没有就选第一条）。只在本函数里做，靠
-       * mpvMenuSig 去重，不会每次状态推送都重新选。 */
-      if (!subtitleAutoSuppressed && !selSub && mpvSubList.length) {
-        var auto = null;
-        for (var k = 0; k < mpvSubList.length; k++) {
-          if (mpvSubList[k].default) { auto = mpvSubList[k]; break; }
-        }
-        if (!auto) auto = mpvSubList[0];
-        if (auto && auto.id) {
-          mountedSubId = 'mpv:' + auto.id;
+      /* 自动挂字幕：mpv 的 sid=auto 会先按容器 default 自行选中（例如内嵌 PGS），
+       * 不能因为 selSub 非空就以为已经符合 main 的优先级。没被用户接管时，以
+       * main 的优先级（外挂 > 文本 default > 位图 default > 唯一文本 > 位图兜底）
+       * 为准；mpv 先选错就改选，没有符合项却自选了就关掉。只在本函数里做，
+       * 靠 mpvMenuSig 去重，同一结果不会反复下发。 */
+      if (!subtitleAutoSuppressed && !subtitleManual && mpvSubList.length) {
+        var auto = pickAutoSubtitle(mpvSubList);
+        var selId = selSub ? selSub.id : '';
+        if (auto && auto.id != null) {
+          if (String(auto.id) !== String(selId)) {
+            mountedSubId = 'mpv:' + auto.id;
+            var mb = window.DesktopMpv;
+            if (mb && typeof mb.setSid === 'function') mb.setSid(auto.id);
+          }
+        } else if (selSub) {
+          mountedSubId = '';
           var mb = window.DesktopMpv;
-          if (mb && typeof mb.setSid === 'function') mb.setSid(auto.id);
+          if (mb && typeof mb.setSid === 'function') mb.setSid(null);
         }
       }
       refreshAudioMenu();
@@ -2790,7 +2796,12 @@ var mpvDragTimer = null;
         else if (s.type) bits.push(s.type.toUpperCase());
         meta.textContent = bits.join(' · ');
         item.appendChild(meta);
-        item.addEventListener('click', function () { mountMpvSubtitle(s, false); });
+        item.addEventListener('click', function () {
+          // 用户亲手点选字幕 = 手动接管；此后 track-list 重刷或 addSub 生效前的空窗
+          // 都不能让自动逻辑再挑另一条轨来覆盖。
+          subtitleManual = true;
+          mountMpvSubtitle(s, false);
+        });
         list.appendChild(item);
       });
     }
@@ -2800,6 +2811,7 @@ var mpvDragTimer = null;
     // refreshMpvMenus 里复用同路径的轨，绝不能再沿路径 addSub 一遍（会多出同名轨）。
     function addDroppedSubtitle(p) {
       if (!p) return null;
+      subtitleManual = true;  // 拖入文件同样是用户亲手选择
       var np = normPath(p);
       var dup = droppedSubs.some(function (f) { return normPath(f) === np; });
       if (!dup) droppedSubs.push(p);
@@ -3182,13 +3194,14 @@ var mpvDragTimer = null;
     $('subtitleClose').addEventListener('click', function () { $('subtitlePanel').hidden = true; });
 
     // ---- 字幕样式 / 延时面板 ----
-    // 改字号/颜色/描边/位置/延时都只是把值下发成 mpv 的 sub-* 属性（毫秒级，不重建任何东西）。
+    // 改字号/颜色/描边/延时都只是把值下发成 mpv 的 sub-* 属性（毫秒级，不重建任何东西）。
 
     function bindSubtitleStylePanel() {
       $('subSize').addEventListener('change', function () {
         var v = Number(this.value);
         subStyle.size = isSubSize(v) ? v : defaultSubStyle().size;
-        applySubtitleStyle(); // 即时预览
+        applySubtitleStyle();
+        saveSubStyle(); // 改动即保存
       });
       var colorBtns = document.querySelectorAll('#subColors .sub-color');
       for (var i = 0; i < colorBtns.length; i++) {
@@ -3197,38 +3210,25 @@ var mpvDragTimer = null;
           subStyle.color = isSubColor(c) ? c : '#ffffff';
           applySubtitleStyle();
           refreshSubStyleControls();
+          saveSubStyle();
         });
       }
       $('subOutline').addEventListener('change', function () {
         subStyle.outline = this.checked === true;
         applySubtitleStyle();
-      });
-      $('subPosInside').addEventListener('change', function () {
-        if (!this.checked) return;
-        subStyle.position = 'inside';
-        applySubtitleStyle();
-      });
-      $('subPosBelow').addEventListener('change', function () {
-        if (!this.checked) return;
-        subStyle.position = 'below';
-        applySubtitleStyle();
+        saveSubStyle();
       });
       $('subDelay').addEventListener('input', function () {
         // 只更新数值和文案，不重建字幕轨（重建统一在 change 里做）
         setSubDelay(Math.round(Number(this.value) * 1000));
       });
       $('subDelay').addEventListener('change', function () { pushMpvSubtitleStyle(false); });
-      $('subSave').addEventListener('click', function () {
-        // 规格：只有点「保存」才写 localStorage。保存后以后打开的片都沿用这套样式。
-        saveSubStyle();
-        toast('字幕样式已保存');
-      });
       $('subReset').addEventListener('click', function () {
         subStyle = defaultSubStyle();
         applySubtitleStyle();
         refreshSubStyleControls();
-        // 不落盘：按规格只有点「保存」才算数
-        toast('已恢复默认样式，点「保存」后记住', 5000);
+        saveSubStyle(); // 重置同样落盘：已经没有「保存」按钮了
+        toast('已恢复默认样式');
       });
       refreshSubStyleControls();
     }

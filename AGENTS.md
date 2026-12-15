@@ -15,7 +15,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 
 | 文件 | 职责 |
 |---|---|
-| `src/index.html` (~3424 行) | 整个前端。播放器装配、弹幕（去重/窗口/跳播补场）、mpv 轨道菜单（字幕/音轨）+ 字幕样式下发、画面适配、循环方式/下一集/打开文件夹自动开播、停止播放、断点续播、设置页、拖放 |
+| `src/index.html` (~3410 行) | 整个前端。播放器装配、弹幕（去重/窗口/跳播补场）、mpv 轨道菜单（字幕/音轨）+ 字幕样式下发、画面适配、循环方式/下一集/打开文件夹自动开播、停止播放、断点续播、设置页、拖放 |
 | `src/native-player.js` | mpv 接线层（`DesktopNativePlayer` / `DesktopMpv`）：异步 IPC + 事件，给 Artplayer 一个假 `<video>` 的 provider |
 | `src/native-timeline.js` | 假 `<video>` 垫片：时间轴/事件由 mpv 的 250ms 状态推送伪造 |
 | `src/vendor/artplayer.js` | 播放器内核，本地副本，**不要改** |
@@ -160,7 +160,7 @@ set_autostart(enable) -> Result<bool, String>
 
 ### 3.8 前端总览：单文件 IIFE 的结构
 
-`src/index.html` 约 **3424 行**（对齐 main 的循环/下一集/去重/跳播之后），**CSS 与 JS 全部内联、无构建步骤**、ES5 风格大 IIFE。播放内核是 mpv：`src/native-player.js` 负责接线（`window.DesktopNativePlayer` / `window.DesktopMpv`），`src/native-timeline.js` 是假 `<video>` 垫片（时间轴/事件自己发）。
+`src/index.html` 约 **3410 行**（对齐 main 的循环/下一集/去重/跳播/字幕面板之后），**CSS 与 JS 全部内联、无构建步骤**、ES5 风格大 IIFE。播放内核是 mpv：`src/native-player.js` 负责接线（`window.DesktopNativePlayer` / `window.DesktopMpv`），`src/native-timeline.js` 是假 `<video>` 垫片（时间轴/事件自己发）。
 
 分区（行号为大致边界，改动时按注释找）：
 
@@ -215,6 +215,9 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 
 - `kind 'mpv'`：已经在 track-list 里的轨（内嵌，或 `--sub-auto=fuzzy` 已拉起的外挂）→ `setSid(id)`。**绝不能再 `addSub` 一遍**，否则同一条字幕会出现两条同名轨（手机仓实测踩过）。
 - `kind 'mpvFile'`：用户拖进来、mpv 还没拉起的磁盘文件 → `addSub(path, true)`。
+- **菜单顺序对齐 main：外挂（含拖入）排在前面，内嵌轨排在后面**；mpv 的 track-list 可能把外挂放末尾，`refreshMpvMenus()` 必须分桶后再 `extItems.concat(embItems)`，不能直接按返回顺序渲染。
+- **用户未接管字幕时的自动挂载按 main 优先级**：外挂（含 `--sub-auto=fuzzy` 已拉起的同目录字幕）> 内嵌文本 `default` > 内嵌位图 `default` > 唯一一条内嵌文本轨 > 位图兜底 > 不选（多条未标默认的文本轨不替用户选）。双 `default` 时文本必须先于位图，不能按 track-list 顺序让 PGS 抢走 SRT；也不能盲选 `mpvSubList[0]`，否则外挂 ASS 会被内嵌 PGS 顶掉。**mpv 的 `sid=auto` 可能先按容器 default 选中内嵌 PGS，所以不能只在 `!selSub` 时才执行这套优先级**：没被手动接管时始终计算 `pickAutoSubtitle()`，与 mpv 当前 selected 不同就 `setSid(auto.id)`；`pickAutoSubtitle()` 为 null 而 mpv 擅自选了轨时 `setSid(null)`（多条文本无 default 时 main 不替用户选）。未手动接管时此逻辑可以覆盖 mpv 的预选，用户点菜单/拖入后才由 `subtitleManual` 接管。
+- **手动令牌**：`subtitleManual`（菜单点选、拖入字幕文件置位）与 `subtitleAutoSuppressed`（手动关闭字幕置位）都声明在外层、换片在 `mpvOpenVideoAsync` 里一起复位。自动分支只受 `!subtitleAutoSuppressed && !subtitleManual && mpvSubList.length` 约束，`selSub` 只用来和 `pickAutoSubtitle()` 的结果比较（相同不下发、不同才改选/关闭）；若把 `!selSub` 加回准入条件，mpv 预选的内嵌 PGS 会挡住外挂 ASS。
 
 **交互**：关闭字幕 = `setSid(null)`（mpv 写 `sid=no`，不能写 0）；换片 = `setSidAuto()`（`sid` 是黏性属性，不复位会「这集没字幕」）；菜单高亮只认 track-list 的 `selected`，换轨后由 `onTracks` / 重试重建。
 
@@ -227,10 +230,12 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 | 字号 32/38/44 | `sub-scale` | 32px 锚定 1.0，其余按比例（44→1.375） |
 | 颜色 白/黄/青 | `sub-color` | `#RRGGBB` |
 | 描边 开/关 | `sub-outline-size` | 3 / 0 |
-| 位置 画面内/下方 | `sub-pos` | 见下 |
+| 位置（固定画面内底部） | `sub-pos` | 见下；面板不再提供位置选项 |
 | 延时 ±10s | `sub-delay` | 换片归零并强制重推 |
 
-`sub-pos` 有两套语义（手机仓 2026-11-19 实测）：**文本** = 百分比 × 窗口高；**位图（PGS/VobSub）** = 只平移画布下半部，`100` 才是「不动」。所以位图轨固定给 100，文本按可见画面宿主窗口换算（inside ≈ 98.3、below = 100）。判断类型**看 `codec`**，不能看 track-list 的 `image` 字段（mpv 对 `hdmv_pgs_subtitle` 返回 `image:false`）。
+`sub-pos` 有两套语义（手机仓 2026-11-19 实测）：**文本** = 百分比 × 窗口高；**位图（PGS/VobSub）** = 只平移画布下半部，`100` 才是「不动」。所以位图轨固定给 100，文本固定 95（离可见画面底边 5%，对齐 main 的固定布局；不再有「画面下方」选项）。判断类型**看 `codec`**，不能看 track-list 的 `image` 字段（mpv 对 `hdmv_pgs_subtitle` 返回 `image:false`）。
+
+**已知差异（尚未移植）**：main `b20984b` 会在 Web 层用 96×96 canvas 每秒采样 `sampleContentBounds()` 检测「烧录黑边」（2.39:1 压进 16:9 的片源，黑边是帧像素、不是播放器留的边），再收窄字幕框；mpv 版删掉了 canvas/字幕贴图层，目前 `sub-pos` 固定 95/100，所以烧录黑边片的字幕仍会落进黑边。要补齐必须在 mpv 侧检测真实内容区再动态下发 `sub-pos`（mpv 有 `cropdetect`/`vf-metadata`、`--sub-use-margins` 等能力，需实机验证开销与位图语义），不要误以为宿主窗口的 `videoPictureBox()` 能解决帧内黑边。
 
 ### 3.12 音轨（mpv 直接解码）
 
@@ -248,8 +253,8 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 ### 3.14 断点续播 / 设置 / 命令行打开
 
 - **断点续播**：`bplayer_resume` 存 `{ path, position, duration, updatedAt }` 数组；播放中每 5 秒节流写一次，`ended` 删该条，读取时丢弃 30 天前的记录。
-- **设置页 / 循环方式**：`bplayer_settings` 存 `fit` + `loop`（`SETTINGS_VER = 6`，默认 `loop: 'list'`）；兼容 main 的带 loop 的 v5 和 mpv 旧 v5（只有 fit → loop 回落列表）及 v3/v4 的 fit；改了即存；自启动走 `get_autostart` / `set_autostart`。
-- **字幕面板**：`bplayer_subtitle_style`（字号 / 颜色 / 描边 / 位置 / 延时），**只有点「保存」才写**，预览即时生效但不落盘、不跨片。
+- **设置页 / 循环方式**：设置弹窗与 main 一致，只有「开机自动启动」复选框与版本行，没有旧版 `.settings-desc` 说明和 `.settings-foot` mpv 页脚。`bplayer_settings` 存 `fit` + `loop`（`SETTINGS_VER = 6`，默认 `loop: 'list'`）；兼容 main 的带 loop 的 v5 和 mpv 旧 v5（只有 fit → loop 回落列表）及 v3/v4 的 fit；改了即存；自启动走 `get_autostart` / `set_autostart`。
+- **字幕面板**：与 main 最终版一致，只有字号 / 颜色 / 描边 / 延时，没有位置行、保存按钮和底部说明。`bplayer_subtitle_style` 只存 `{ size, color, outline, ver: 2 }`：字号 / 颜色 / 描边改动即生效并落盘，「重置为默认」同样落盘；延时即时下发但永不落盘、换片归零。旧存档里的 `position` 字段一律忽略。
 - **没有进度胶囊**（音轨转码/字幕抽取都随 P3 删除）。
 - **命令行 / 文件关联**：启动后 `invoke('take_open_file')` 取首次参数；运行中监听 `bplayer://open-file` 事件换片。
 
@@ -292,6 +297,7 @@ npm run test:seek       # 跳播补场判据 + 窗口化弹幕 + mpv 窗口 load
 npm run test:loop       # 循环方式 + 手动下一集 + 设置存档 v5→v6 迁移
 npm run test:next       # 控制栏下一集按钮：挂载、禁用、点击穿透、状态刷新
 npm run test:folder     # 打开文件夹自动开播决策 folderStartIndex
+npm run test:subtitle   # 字幕面板：无保存/位置/说明，改动与重置即保存，延时不落盘，mpv sub-pos 95/100，自动挂载优先级/手动令牌，设置弹窗无旧说明页脚
 ```
 
 改了 mpv 的 `ended` → 重播/换集路径后，静态测试不够：用短演示片确认 `replayCurrent()`（`currentTime=0; play()`）能再触发一次 `ended`，且上一部片的 EOF 残留不会误触发下一集。
@@ -303,7 +309,7 @@ npm run test:folder     # 打开文件夹自动开播决策 folderStartIndex
 **作用域**：`index.html` 是一个大 IIFE，但内部有二级块作用域——`createPlayer` 在 2 空格缩进，播放器相关逻辑（字幕/音轨菜单、`desktopLoadVideo`、`stopPlayback`）在 4 空格缩进的块里。**块内的函数声明不会外泄**，从外层调用会 `ReferenceError`。要跨层用，就显式挪到外层或挂到对象上。
 **反过来也一样：内层能读外层，外层读不到内层**（2026-11-19 实测踩到）。给「播放器侧（4 空格块）」加状态变量时，如果外层 `mpvOpenVideoAsync`（2 空格）也要读写它，声明必须放在**外层**（跟 `var mpvFitKey` 一起），否则一开会弹 `ReferenceError: xxx is not defined` 的 toast、视频打不开且界面回空态 —— 而 `syntax-check.mjs` 只查语法、**查不出这种运行时作用域错误**，必须真跑一次打开视频才能发现。
 
-**内嵌字幕要前端补一次自动挂，别指望 mpv 自己选**：mpv 只在容器把某条字幕轨标了 `default` 时才自动选 `sid`；大量 MKV 一条都不标，表现是「画面出来了、没有字幕」。旧 Web 层是按「default > 唯一内嵌文本轨」自动挂的，`refreshMpvMenus()` 里补了同一行为：没选中、用户本片没手动关过（`subtitleAutoSuppressed`）、且有字幕轨 → `setSid(default 或第一条)`。**用户手动「关闭字幕」后必须置 `subtitleAutoSuppressed = true`**，否则下一次 track-list 刷新又把字幕挂回去；换片在 `mpvOpenVideoAsync` 里复位。
+**字幕自动挂靠前端补，别指望 mpv 自己选**：mpv 的 `sid=auto` 会按容器 default 自行预选（例如内嵌 PGS），外挂轨又可能排在内嵌轨后面，所以不能只在 `selSub` 为空时才补。`refreshMpvMenus()` 在用户本片没手动接管（`!subtitleManual`、`!subtitleAutoSuppressed`）时始终按 main 的优先级比较：`pickAutoSubtitle()` 依次选外挂、内嵌文本 default、内嵌位图 default、唯一内嵌文本轨、位图兜底；与 mpv 当前 selected 不同就 `setSid(auto.id)` 改选，多文本轨且无 default（`pickAutoSubtitle()` 为 null）时若 mpv 擅自选了就 `setSid(null)` 关掉。**用户手动「关闭字幕」后必须置 `subtitleAutoSuppressed = true`，菜单点选/拖入字幕必须置 `subtitleManual = true`**，否则下一次 track-list 刷新或 `addSub` 生效前空窗会把用户选择覆盖；两个令牌都在 `mpvOpenVideoAsync` 换片时复位。实机验证：Pan's Labyrinth 夹带外挂 ASS + 内嵌 PGS default，首播必须自动选中外挂 ASS，不能停在 mpv 预选的内嵌 Eng/SUP。
 
 **启动白屏（2026-11-19 用户实测）**：窗口是 `transparent: true`，但 WebView2 在页面画出来之前那块 surface 是白的 → 双击后先闪一下白屏再出界面。修法两条一起上：①`tauri.conf.json` 的窗口 `visible: false` + `backgroundColor: "#0f1116"`；②前端首帧画完后双 rAF 里 `invoke('ui_ready')`，后端 `ui_ready` 才 `show()`。**必须有 800 ms 兜底 show**（setup 里起的线程）——前端脚本异常时窗口会一直藏着，那比白屏更难排查。别只删 `transparent` 了事：透明是 mpv 子窗口透出来的前提。
 
@@ -343,9 +349,9 @@ npm run test:folder     # 打开文件夹自动开播决策 folderStartIndex
 
 **画面定位一律按「实际可见画面」**：mpv 的宿主子窗口矩形必须用 `videoPictureBox(hostW, hostH, videoWidth, videoHeight, appSettings.fit)` 反算，**不能用容器尺寸**。默认 `fit = 'contain'`，有黑边时容器比真画面大一圈，按容器算会让画面整体偏出去（4:3 片在 16:9 窗口里偏约 190px）。`object-fit` 变化**不触发 `ResizeObserver`**（元素尺寸没变），所以 `applyFitMode()` 直接调 `syncMpvRect()` 重算并下发；字幕/位图的位置由 mpv 自己按 `sub-pos` 算，前端不再摆层。
 
-**字幕样式/延时只走 mpv 属性**：字号→`sub-scale`、颜色→`sub-color`、描边→`sub-outline-size`、位置→`sub-pos`、延时→`sub-delay`，统一经 `pushMpvSubtitleStyle()`（按值去重）。**不要**再改 Web 层 CSS 变量、不要再用 blob 位移 SRT 文本 —— 那些实现已随 P3 删除；mpv 的 `sub-pos` 对文本与位图是两套语义（位图固定 100），判类型看 `codec`。
+**字幕样式/延时只走 mpv 属性**：字号→`sub-scale`、颜色→`sub-color`、描边→`sub-outline-size`、固定位置→`sub-pos`（文本 95 / 位图 100）、延时→`sub-delay`，统一经 `pushMpvSubtitleStyle()`（按值去重）。**不要**再改 Web 层 CSS 变量、不要再用 blob 位移 SRT 文本 —— 那些实现已随 P3 删除；mpv 的 `sub-pos` 对文本与位图是两套语义，判类型看 `codec`。**字幕面板必须保持 main 的「改动即保存」语义**：没有保存按钮、位置单选和说明 footer；不要退回「只有点保存才写 localStorage / 未保存预览不跨片」那套，否则用户改完样式换片就丢。
 
-**三类存档语义别混**：`bplayer_settings`（齿轮页：P3 后只剩 `fit`，对齐 main 后存 `fit + loop`、`SETTINGS_VER = 6`，改动即存）、`bplayer_subtitle_style`（字幕样式，**只有点「保存」才写**，预览即时生效但不落盘、不跨片）、`bplayer_resume`（播放位置，自动 5 秒节流存、`ended` 删、30 天过期）。新增任何一个存档都要带 `ver` 字段并对字段做白名单回落。`danmakuManual` 令牌：**只有非空的手动选择才置位**，否则自动配对永久失效。
+**三类存档语义别混**：`bplayer_settings`（齿轮页：P3 后只剩 `fit`，对齐 main 后存 `fit + loop`、`SETTINGS_VER = 6`，改动即存）、`bplayer_subtitle_style`（字幕样式 `size/color/outline/ver 2`，**改动与重置都立即落盘**；延时永不落盘）、`bplayer_resume`（播放位置，自动 5 秒节流存、`ended` 删、30 天过期）。新增任何一个存档都要带 `ver` 字段并对字段做白名单回落。`danmakuManual` 令牌：**只有非空的手动选择才置位**，否则自动配对永久失效。
 
 **设置项改默认值**：`localStorage` 里已经存过的旧值会盖住新默认。凡是改默认值，必须同时升 `SETTINGS_VER` / `CONFIG_VER` / `DENSITY_VER` / `SUB_STYLE_VER` 并让旧存档（无版本号）回落到新默认，否则老用户看不到变化。**换了档位集合时，光升版本号还不够**：旧值可能落在新 `<option>` 列表之外，`sel.value = String(旧值)` 会把下拉框置成无选中（面板空白）而样式仍在生效 —— 必须在 `loadSubStyle` 里做显式档位映射（`SUB_SIZE_V1_MAP`，字幕字号 v1→v2 就是这么迁的）。
 
