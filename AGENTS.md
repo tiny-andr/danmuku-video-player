@@ -235,7 +235,7 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 
 `sub-pos` 有两套语义（手机仓 2026-11-19 实测）：**文本** = 百分比 × 窗口高；**位图（PGS/VobSub）** = 只平移画布下半部，`100` 才是「不动」。所以位图轨固定给 100，文本固定 95（离可见画面底边 5%，对齐 main 的固定布局；不再有「画面下方」选项）。判断类型**看 `codec`**，不能看 track-list 的 `image` 字段（mpv 对 `hdmv_pgs_subtitle` 返回 `image:false`）。
 
-**已知差异（尚未移植）**：main `b20984b` 会在 Web 层用 96×96 canvas 每秒采样 `sampleContentBounds()` 检测「烧录黑边」（2.39:1 压进 16:9 的片源，黑边是帧像素、不是播放器留的边），再收窄字幕框；mpv 版删掉了 canvas/字幕贴图层，目前 `sub-pos` 固定 95/100，所以烧录黑边片的字幕仍会落进黑边。要补齐必须在 mpv 侧检测真实内容区再动态下发 `sub-pos`（mpv 有 `cropdetect`/`vf-metadata`、`--sub-use-margins` 等能力，需实机验证开销与位图语义），不要误以为宿主窗口的 `videoPictureBox()` 能解决帧内黑边。
+**已知差异（明确不移植）**：main `b20984b` 会在 Web 层用 96×96 canvas 每秒采样 `sampleContentBounds()` 检测「烧录黑边」（2.39:1 压进 16:9 的片源，黑边是帧像素、不是播放器留的边），再收窄字幕框；mpv 版删掉了 canvas/字幕贴图层，目前 `sub-pos` 固定 95/100，所以烧录黑边片的字幕仍会落进黑边。用户 2026-12-15 明确确认这是小体验问题、**不要求移植**，保留现状即可；不要为它引入 `cropdetect`/`vf-metadata` 或动态 `sub-pos` 复杂度（也不要误以为宿主窗口的 `videoPictureBox()` 能解决帧内黑边）。
 
 ### 3.12 音轨（mpv 直接解码）
 
