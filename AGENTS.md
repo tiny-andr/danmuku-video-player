@@ -15,7 +15,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 
 | 文件 | 职责 |
 |---|---|
-| `src/index.html` (~2900 行) | 整个前端。播放器装配、弹幕、mpv 轨道菜单（字幕/音轨）+ 字幕样式下发、画面适配、停止播放、断点续播、设置页、拖放 |
+| `src/index.html` (~3424 行) | 整个前端。播放器装配、弹幕（去重/窗口/跳播补场）、mpv 轨道菜单（字幕/音轨）+ 字幕样式下发、画面适配、循环方式/下一集/打开文件夹自动开播、停止播放、断点续播、设置页、拖放 |
 | `src/native-player.js` | mpv 接线层（`DesktopNativePlayer` / `DesktopMpv`）：异步 IPC + 事件，给 Artplayer 一个假 `<video>` 的 provider |
 | `src/native-timeline.js` | 假 `<video>` 垫片：时间轴/事件由 mpv 的 250ms 状态推送伪造 |
 | `src/vendor/artplayer.js` | 播放器内核，本地副本，**不要改** |
@@ -205,7 +205,7 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 
 - 源格式 B 站 XML / JSON，解析成全量 `danmakuList`；配对规则在 Rust `pair_danmaku`（xml 优先、忽略大小写、64 MB 上限）；`danmakuManual` 令牌只有**非空的手动选择**才置位。自动配对不弹 toast，手动装载才提示；没有同名弹幕时静默。
 - **装进插件的队列只有一条路**：`danmakuQueue()` = `densityFilter(dedupeOnScreen(filterDanmaku(danmakuList), danmakuOnScreenSeconds()))`（屏蔽 → 同屏去重 → 密度抽样）。`applyDanmaku()`、密度面板的「保留 N 条」统计、`window.Bplayer.density.kept` 全走它，**不要在别处再拼一次 `densityFilter(filterDanmaku(...))`**。
-- **全片队列按时间窗口注入**：`danmakuWindowSlice` 只把 `[t-180s, t+180s]` 交给插件，播放中每 150 秒滚窗重载（`load()` 完成后再补跳播）；`danmakuWindowGen` 防止晚到的旧窗口重载把旧落点补到新位置。全量 `danmakuList` 不截断。
+- **全片队列按时间窗口注入**：`danmakuWindowQueue(t)` 只把 `[t-180s, t+180s]` 交给插件，播放中每 150 秒滚窗重载（`load()` 完成后再补跳播）；`danmakuWindowGen` 防止晚到的旧窗口重载把旧落点补到新位置。全量 `danmakuList` 不截断。
 - **隐藏同屏重复弹幕**（默认开，勾选项在「🚫 弹幕屏蔽」浮窗里，跟词库存同一个 `bplayer_block_config`，带 `BLOCK_VER = 2`）：`dedupeOnScreen(list, seconds)` 按时间顺序扫，同一 `danmakuKey()`（压空白 + 忽略大小写，不碰标点）距上一条保留项 < `seconds` 才丢；`danmakuOnScreenSeconds()` 取插件 `option.speed`（同步倍速时再除以播放倍速）。速度档位或倍速变化（config / `ratechange`）经 `reapplyDanmakuIfSpanChanged()` 只在窗口真的变了才重装，`applyingDanmaku` 挡住自我触发。
 - **跳播补场**：插件新增 `p.seekTo(t)`（`src/vendor/artplayer-plugin-danmuku.js`）把应还在屏上的条目直接放进 `states.ready` 并打 `$skipAt/$skipFrac/$skipRest`，放出时 `refit()` 按当前时间重算、`roll()` 两步赋值。触发有两条：`art.on('seek')` 直接受理；原生 `seeking` 经 `scheduleDanmakuFlushOnSeek()` 只在位置相对最近 `timeupdate` 超出 3 秒时当跳播。`scheduleDanmakuFlush()` 同一落点 1.5 秒内只处理一次；换片清空基准。mpv 下若恰逢窗口 `load()` 未完成，先记落点，等 load 完成再 `seekTo`；期间又跳/换窗则丢弃旧落点。
 
@@ -345,7 +345,7 @@ npm run test:folder     # 打开文件夹自动开播决策 folderStartIndex
 
 **字幕样式/延时只走 mpv 属性**：字号→`sub-scale`、颜色→`sub-color`、描边→`sub-outline-size`、位置→`sub-pos`、延时→`sub-delay`，统一经 `pushMpvSubtitleStyle()`（按值去重）。**不要**再改 Web 层 CSS 变量、不要再用 blob 位移 SRT 文本 —— 那些实现已随 P3 删除；mpv 的 `sub-pos` 对文本与位图是两套语义（位图固定 100），判类型看 `codec`。
 
-**三类存档语义别混**：`bplayer_settings`（齿轮页开关，P3 后只剩 `fit`，改动即存）、`bplayer_subtitle_style`（字幕样式，**只有点「保存」才写**，预览即时生效但不落盘、不跨片）、`bplayer_resume`（播放位置，自动 5 秒节流存、`ended` 删、30 天过期）。新增任何一个存档都要带 `ver` 字段并对字段做白名单回落。`danmakuManual` 令牌：**只有非空的手动选择才置位**，否则自动配对永久失效。
+**三类存档语义别混**：`bplayer_settings`（齿轮页：P3 后只剩 `fit`，对齐 main 后存 `fit + loop`、`SETTINGS_VER = 6`，改动即存）、`bplayer_subtitle_style`（字幕样式，**只有点「保存」才写**，预览即时生效但不落盘、不跨片）、`bplayer_resume`（播放位置，自动 5 秒节流存、`ended` 删、30 天过期）。新增任何一个存档都要带 `ver` 字段并对字段做白名单回落。`danmakuManual` 令牌：**只有非空的手动选择才置位**，否则自动配对永久失效。
 
 **设置项改默认值**：`localStorage` 里已经存过的旧值会盖住新默认。凡是改默认值，必须同时升 `SETTINGS_VER` / `CONFIG_VER` / `DENSITY_VER` / `SUB_STYLE_VER` 并让旧存档（无版本号）回落到新默认，否则老用户看不到变化。**换了档位集合时，光升版本号还不够**：旧值可能落在新 `<option>` 列表之外，`sel.value = String(旧值)` 会把下拉框置成无选中（面板空白）而样式仍在生效 —— 必须在 `loadSubStyle` 里做显式档位映射（`SUB_SIZE_V1_MAP`，字幕字号 v1→v2 就是这么迁的）。
 
