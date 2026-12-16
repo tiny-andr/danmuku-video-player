@@ -10,6 +10,3 @@ tmp/
 # mpv 运行时约 120 MB（mpv.exe + vulkan-1.dll + fonts.conf），不进仓库；
 # 用 scripts/fetch-mpv.ps1 按固定 URL + SHA256 拉取（说明见 research/mpv-bundle.md）
 src-tauri/resources/mpv/
-
-# 研究报告由独立 worktree 的 research-docs 分支维护，代码分支不跟踪
-/research/
