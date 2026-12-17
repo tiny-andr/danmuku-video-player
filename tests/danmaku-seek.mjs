@@ -293,6 +293,7 @@ function makeWindowCtx(list = []) {
   const resolvers = [];
   const state = {
     list, calls, now: 0, rate: 1,
+    nativeDanmaku: { active: false },
     plugin: {
       option: { speed: 20, synchronousPlayback: false },
       config(opt) { calls.push(['config', opt.danmuku.map((d) => d.text)]); },
@@ -309,7 +310,10 @@ function makeWindowCtx(list = []) {
     var danmakuList = ctx.list;
     var danmakuWindowAnchor = -99999, danmakuWindowGen = 0, danmakuAppliedSpan = -1, applyingDanmaku = false;
     var art = { get currentTime() { return ctx.now; }, get playbackRate() { return ctx.rate; } };
+    var nativeDanmaku = ctx.nativeDanmaku;
     function danmakuPlugin() { return ctx.plugin; }
+    function nativeDanmakuSendStyle(p) { ctx.calls.push(['nativeStyle', p.option.speed]); }
+    function nativeDanmakuSendWindow(t) { ctx.calls.push(['nativeWindow', t]); }
     function filterDanmaku(list) { ctx.calls.push(['filter']); return list; }
     function densityFilter(list) { ctx.calls.push(['density', list.length]); return list; }
     ${body}
@@ -370,6 +374,23 @@ const D2 = (time, text) => ({ time, text });
   check('mpv：旧 load 完成后不补旧落点', calls.some((c) => c[0] === 'seekTo' && c[1] === 600), false);
   resolvers[1](); await Promise.resolve(); await Promise.resolve();
   check('mpv：最新 load 完成后补最新落点', calls[calls.length - 1], ['seekTo', 900]);
+}
+
+{
+  // 原生层接管时，换窗口只下发原生队列，不再让 Web 插件 config/load/seekTo。
+  const { state, calls, api } = makeWindowCtx([D2(600, 'far'), D2(700, 'near')]);
+  state.nativeDanmaku.active = true;
+  state.now = 650;
+  api.catchUp(state.plugin, 650);
+  check('原生：窗口外只下发原生队列', calls.filter((c) => c[0] === 'config' || c[0] === 'load' || c[0] === 'seekTo'), []);
+  check('原生：窗口外下发 style + window', calls.filter((c) => c[0] === 'nativeStyle' || c[0] === 'nativeWindow').length, 2);
+  await Promise.resolve(); await Promise.resolve();
+  check('原生：load 完成回调不调用 Web seekTo', calls.some((c) => c[0] === 'seekTo'), false);
+  state.calls.length = 0;
+  api.catchUp(state.plugin, 700);
+  await Promise.resolve(); await Promise.resolve();
+  check('原生：窗口内不重装、不调用 Web seekTo（由 sync 重新落点）',
+    calls.filter((c) => c[0] === 'nativeWindow' || c[0] === 'seekTo' || c[0] === 'config' || c[0] === 'load'), []);
 }
 
 {

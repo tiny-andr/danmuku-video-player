@@ -9,7 +9,7 @@
 Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML 与字幕一起播。
 
 - 前端**没有构建步骤**：`src/index.html` 是唯一入口，CSS 与 JS 全部内联，`src/vendor/` 下的 Artplayer 与两个插件是本地化副本，不走 CDN。
-- 后端是 Rust，8 个文件（`lib.rs` + 6 个模块 + `main.rs`）：**没有转码/解析模块** —— 解码、渲染、字幕全交给 `mpv.exe` 子进程，Rust 侧只做 mpv 进程 / JSON IPC / Win32 宿主子窗口，以及文件系统与注册表命令的薄封装。
+- 后端是 Rust，9 个文件（`lib.rs` + 7 个模块 + `main.rs`）：**没有转码/解析模块** —— 解码、渲染、字幕全交给 `mpv.exe` 子进程，Rust 侧只做 mpv 进程 / JSON IPC / Win32 宿主子窗口，以及文件系统与注册表命令的薄封装。弹幕的原生覆盖层是 C++/D3D11/D2D/DirectComposition，由 `native_danmaku.rs` 通过 C ABI 管理。
 
 ## 2. 代码地图
 
@@ -21,6 +21,8 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 | `src/vendor/artplayer.js` | 播放器内核，本地副本，**不要改** |
 | `src/vendor/artplayer-plugin-danmuku.js` | 弹幕插件，本地副本，只在必要时打补丁（`.orig.js` 保留原版） |
 | `src-tauri/src/lib.rs` | 命令注册与薄壳：文件系统命令（`fs_stat` / `scan_folder` / `scan_subtitles` / `pair_danmaku` / `read_text` / `reveal_path` / 选文件）、29 条 `mpv_*` 命令、`window_set_fullscreen`（mpv 原生全屏桥）、`MpvState` 与 250 ms 状态推送、旧缓存产物过滤（`CACHE_TAG` / `is_cache_name`） |
+| `src-tauri/src/native_danmaku.rs` | 原生弹幕覆盖层的 Rust 外壳：DComp 句柄生命周期、队列清洗/排序、样式校验、`mpv_native_status/queue/style/sync` 四条命令（`BPLAYER_NATIVE_DANMAKU=0` 可禁用） |
+| `src-tauri/native/overlay_core.cpp` / `overlay_api.h` | C++ 原生覆盖层：独立渲染线程、D3D11→D2D1→DirectWrite→DirectComposition；按时间外推画滚动/顶部/底部弹幕，透明背景、不参与 WebView2 合成 |
 | `src-tauri/src/ipc.rs` | mpv JSON IPC 客户端（Windows 命名管道，`PeekNamedPipe` 轮询读）：命令收发、`request_id`/`event` 分发、断线感知 |
 | `src-tauri/src/proc.rs` | mpv 子进程：16 条启动参数、`CREATE_NO_WINDOW`、Job Object（`KILL_ON_JOB_CLOSE`）、看门狗、`quit`→`kill` 收尾 |
 | `src-tauri/src/hostwnd.rs` | Win32 宿主子窗口（mpv 的渲染容器）：`CreateWindowExW` / `MoveWindow` / `SetWindowPos(HWND_BOTTOM)` / 显隐 / 销毁 |
@@ -64,6 +66,7 @@ where F: FnOnce() -> T + Send + 'static, T: Send + 'static
 - `read_capped(path, MAX_READ_BYTES)` 是**所有整读路径的强制入口**（弹幕 / 文本），超限即 Err。弹幕路径把 Err 当「没有弹幕」静默处理，文本路径把 Err 交给 toast。
 - `run()` 顺序：**`.plugin(tauri_plugin_single_instance)` 必须第一个** → 其余插件 → `.manage(...)`（`PendingOpen` / `MpvState`）→ `.invoke_handler(generate_handler![...])` → `setup`（设窗口标题、把 argv 里的视频存进 `PendingOpen`、延迟 300 ms 后台初始化 mpv）→ 关窗事件里 `MpvState::shutdown()`。前端命令清单以 `generate_handler!` 为准。
 - 其余 29 条 `mpv_*` 命令（初始化 / 播放控制 / 切轨 / 字幕属性 / 画面几何 / 截图）都是「`mpv_inner(app)` + `blocking()` + 一条 IPC」的薄壳，参数语义见 `research/mpv-p1-rust.md` / `mpv-p2-rust.md`。
+- 另有 4 条 `mpv_native_*` 命令不经过 mpv IPC，直接走 `native_danmaku`；它们同样用 `blocking()` 包住，避免 DirectComposition/队列拷贝阻塞 Tauri 串行命令通道。
 - `window_set_fullscreen(fullscreen)`：mpv 通路全屏专用，调 Tauri `win.set_fullscreen()` 切主窗口原生全屏。不要改成前端 `window.setFullscreen`（ACL 没开，且浏览器原生全屏会黑屏，见 §5）。
 
 ### 3.3 `ipc.rs` — mpv JSON IPC（Windows 命名管道）
@@ -264,6 +267,16 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 - `art.on('video:ended')` → `window.__BplayerNext()`：`nextEpisodeIndex()` 返回 -1、等于当前集或单集循环时 `replayCurrent()`（`art.currentTime = 0; art.play()`，不重载）；否则 `desktopLoadVideo(ep, null, next)` 并接失败 toast。**不要设 `art.loop = true`**（会和这条重播竞争），不要改 native-player 的 `endedSent/eof` 逻辑。
 - 控制栏左侧播放/暂停右边是手动「下一集」按钮 `#ctlNext`（`mountNextControl()`），走 `manualNextIndex()`：**单集循环下手动也真的换下一集**；列表 ≤1 或当前片不在列表时置灰，点击 `stopPropagation` 不穿透。可用性由 `window.__BplayerNextState()` 和 `refreshNextControl()` 算，`renderPlaylist()` 末尾和控制栏 `art.on('control', ...)` 显示时刷新。
 
+### 3.16 原生弹幕覆盖层（DirectComposition）
+
+- **目标**：视频和弹幕在 mpv 出画路径上进入同一显示树，不再让透明 WebView2 为每帧重合成弹幕；前端仍负责解析、屏蔽、去重、密度、时间窗口与车道队列，C++ 只负责按时间画。
+- **启用**：`nativeDanmaku` 初始化时调用 `mpv_native_status`；`BPLAYER_NATIVE_DANMAKU=0/false/off/no` 或环境缺失/无解码能力时回退到 Web 层弹幕。激活时 `body.bplayer-native-danmaku` 只藏 `.art-danmuku`，并 `p.config({danmuku:[]}); p.load()` 清空插件 Web 队列；关闭原生或失败时移除 body 类并重新 `applyDanmaku()` 恢复 DOM 渲染。
+- **数据流**：`danmakuLoadWindow(t)` → `nativeDanmakuSendStyle()`（字号/透明度/速度/上下边距/显示模式/防重叠）+ `nativeDanmakuSendWindow()`（`mpv_native_queue`，字段 `text/start/mode/color`）；`nativeDanmakuSyncNow(state)` 经 250 ms mpv 状态与 `play/pause/seek` 事件节流发送 `{time, playing, rate, active}`，只在 key 变化时下发。`active` 同时受原生可用、弹幕可见（`p.option.visible`）、非 EOF 约束；C++ 在两次同步间按 `wall clock × rate` 外推时间。
+- **样式与布局**：`native_danmaku.rs` 校验并 clamp 字号、边距、模式 mask；`overlay_core.cpp` 使用 DWrite 字体回退链（SimHei / Microsoft YaHei UI 等），固定 30 号在 4K 下偏小，因此前端按窗口高度换算字号（范围 16–96）；**没有**在素材里改普通字幕轨或 mpv 的 `sub-*` 属性。普通字幕仍由 mpv/libass 独立显示，两者可同时存在（真机与 IPC `sub-text` 已验证）。
+- **队列清洗**：Rust 侧丢弃空文本/非有限时间/越界 mode，换行变空格、去控制字符、单条截 512 UTF-16、总量上限 2,000,000 单元 / 50,000 条，按 `start` 排序后交给 C++；颜色取低 24 位 RGB。C++ 侧按 `[t-duration, t]` 取出、按 mode 分车道（滚动 0 / 顶部 1 / 底部 2），同屏量受前端密度和窗口控制。
+- **窗口与生命周期**：`lib.rs` 的 `MpvInner` 持有 `Overlay`；`mpv_init_impl` 在宿主窗口创建后 `Overlay::create(host)`，失败把原因写入 `overlay_error`；`MpvState::shutdown` 先 drop overlay 再销毁宿主窗口，`Drop` 调 `bplayer_overlay_destroy` 停止渲染线程并 join。`mpv_set_video_rect_impl` 每次更新宿主矩形后调用 `overlay.resize(client_size(host))`。C++ 以 `CreateTargetForHwnd(host_hwnd, TRUE)` 绑定 topmost DirectComposition 目标，渲染线程独占设备/线程，UI/mpv 线程只持锁改状态。
+- **验证**：`npm run test:native` 钉住颜色/样式换算、队列字段、状态同步去重；`npm run test:seek` 覆盖窗口化分支；真机冒烟见 `H:\tmp\bplayer-native-exp\notes\` 与 `H:\Project\Bplayer\research\danmaku-native-overlay-implementation.md`（原生标签、普通字幕共存、暂停/拖动/倍速/全屏、禁用回退、静音测试）。
+
 ## 4. 构建与验证
 
 ```powershell
@@ -284,10 +297,10 @@ Start-Process 'src-tauri\target\release\danmuku-video-player.exe'
 注意：`document.getElementById('someRange').value` 在面板**没打开过**时读到的是 HTML 初始值，不是运行时配置。验证默认值必须先把面板打开。
 
 ```powershell
-cargo test --lib                     # Rust 单测 37 条（都不需要片源）：argv 解析、文件名/排序、IPC 分发、mpv 启动参数、宿主窗口
+cargo test --lib                     # Rust 单测 41 条（都不需要片源）：argv 解析、文件名/排序、IPC 分发、mpv 启动参数、宿主窗口、原生弹幕清洗
 ```
 
-37 条构成：`lib.rs` 18（文件名规则、自然排序、弹幕配对、64 MB 上限、画面几何参数归一化）、`open_file` 9（argv 解析）、`ipc` 5（消息分类 / 半行切分 / 交错与乱序分发 / 管道路径）、`proc` 2（16 条启动参数、坏参数 spawn 前 Err）、`hostwnd` 2（类名与宽字符串、空句柄）、`blocking` 1。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
+41 条构成：`lib.rs` 18（文件名规则、自然排序、弹幕配对、64 MB 上限、画面几何参数归一化）、`open_file` 9（argv 解析）、`ipc` 5（消息分类 / 半行切分 / 交错与乱序分发 / 管道路径）、`proc` 2（16 条启动参数、坏参数 spawn 前 Err）、`hostwnd` 2（类名与宽字符串、空句柄）、`blocking` 1、`native_danmaku` 4（默认启用与显式关闭、mode mask、队列清洗/排序/UTF-16、长度上限与控制字符）。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
 
 前端回归（从 `src/index.html` 抠真函数跑，不启动播放器）：
 
@@ -298,6 +311,7 @@ npm run test:loop       # 循环方式 + 手动下一集 + 设置存档 v5→v6 
 npm run test:next       # 控制栏下一集按钮：挂载、禁用、点击穿透、状态刷新
 npm run test:folder     # 打开文件夹自动开播决策 folderStartIndex
 npm run test:subtitle   # 字幕面板：无保存/位置/说明，改动与重置即保存，延时不落盘，mpv sub-pos 95/100，自动挂载优先级/手动令牌，设置弹窗无旧说明页脚
+npm run test:native     # 原生弹幕桥：颜色/样式换算、窗口队列字段、外推时钟同步与去重
 ```
 
 改了 mpv 的 `ended` → 重播/换集路径后，静态测试不够：用短演示片确认 `replayCurrent()`（`currentTime=0; play()`）能再触发一次 `ended`，且上一部片的 EOF 残留不会误触发下一集。
@@ -317,6 +331,8 @@ npm run test:subtitle   # 字幕面板：无保存/位置/说明，改动与重�
 
 **弹幕队列必须按时间窗口注入，全量喂给插件会每帧扫全片（2026-11-19 真片实测）**：用户拿一部 143 分钟、**61566 条**弹幕的片子（`All.Wishes.Come.True.2026.2160p...mkv`）测出来弹幕"走两步停一步"，而 mpv 画面不掉帧（开/关弹幕时 mpv 8 秒丢帧 24 vs 23，几乎一样）—— 卡的只有 WebView 这层。根因在弹幕插件 `update()`：它每帧遍历自己的 `wait`/`ready`/`emit` 三个状态数组，全量注入时等于每帧扫 61566 条，实测**每帧 JS 5–21ms、rAF 从 165fps 掉到 86fps**。修法是 `applyDanmaku()` 只注入**当前时间窗口**（`danmakuWindowSlice`：`[t-180s, t+180s]`），播放中每 150 秒滚一次窗口重新 `p.load()`，插件内部常驻 2–3 千条。**这不是"截断"**：全量仍留在 `danmakuList` 里，任意时间点都能看到该时段的弹幕（用户明确否决过"按顺序截断前 N 条"的做法 —— 那样只有片头有弹幕）。参考 B 站官方接口同样是分段加载：`x/v2/dm/web/seg.so`，`segment_index` 按 **6 分钟**一包、**每包上限 6000 条**（见 bilibili-API-collect 的 `danmaku_proto.md`），不是把整片弹幕一次下发。滚动 reload 会让屏幕上正在飞的弹幕闪一下，这是窗口化的必然代价，用"2.5 分钟闪一帧"换"每帧卡 10ms"。
 **弹幕卡顿＝垫片时钟只有 4 Hz（2026-11-19 用户实测）**：`DesktopNativeTimeline.create()` 默认 `mode: 'interval'`，`currentTime` 每 250 ms 才跳一次；弹幕插件按它逐帧取时间，表现是「走两步停一步」（老版本用真 `<video>`，时间轴是浏览器逐帧推进的，所以没这问题）。**必须传 `mode: 'raf'` + `pollHz: 4` + `extrapolate: true`**：每帧用「锚点 + 墙钟 × 倍速」外推、250 ms 拉真实值校准。验收判据：连采 60 个 rAF 帧，`currentTime` 变化帧数应 > 55、最大单帧跳变 < 16 ms（修复前是 60 帧里只有 ~4 次变化）。
+
+**原生弹幕层的边界（DirectComposition，2026-12-17 实机验证）**：覆盖层绑定到 `BplayerMpvHost` 宿主窗口；DComp target 的 `topmost=TRUE` 不能省，`false` 会被 mpv 的视频子窗口整个盖住。覆盖层必须在宿主创建之后、且与宿主同进程；C++ 线程自己建 D3D11/D2D1/DComp 设备，每次 `Draw` 都要 `BeginDraw/EndDraw` 并 `Present(1,0)`，只画弹幕字形，透明处不填背景，否则会遮挡视频或形成全屏黑层。**前端先在 JS 做完屏蔽/去重/密度/窗口**，原生层不再抽样，否则相对 DOM 会多出重复或超密弹幕；激活时清空插件 `danmuku` 队列并切掉 `.art-danmuku`，否则 DOM 和原生弹幕会双份显示。`BPLAYER_NATIVE_DANMAKU=0` 时必须能完整回退 DOM（实测 `.art-danmuku` 恢复 `display:block` 且插件有队列）。原生层不接管普通字幕、不依赖 libass 动画，暂停/拖动/倍速通过 `mpv_native_sync` 墙钟外推 + `play/pause/seek` 事件，不要改回 mpv `osd-overlay`（外部 overlay 在 mpv 0.42 只随视频帧重绘，4K HDR 实测最高约 23–28 更新/秒，60 Hz 面板也上不去）。
 
 **同屏去重不能用插件的 `beforeVisible` 钩子做**：`beforeVisible` 返回 false 只是这一帧不显示，条目仍留在 ready 池里每帧重试，前一条飞走后又会晚点冒出来。必须在装进插件前（`dedupeOnScreen`）直接不进队列；`option.filter` 也只判一次、被拒条目仍留 wait 池。去重与窗口化的唯一入口是 `danmakuQueue()`，密度面板统计和真实注入不能各算一遍。
 

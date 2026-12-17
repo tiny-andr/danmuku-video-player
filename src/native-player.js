@@ -555,6 +555,19 @@
   function pushState(p) {
     applyState(p);
     handleEndFields(p);
+    // 原生弹幕层用真实 mpv 时钟外推；只在页面注册了桥时才调用，避免旧页面报错。
+    if (typeof root.__bplayerMpvState === 'function') {
+      try {
+        root.__bplayerMpvState({
+          time: cache.time,
+          paused: cache.paused,
+          eof: cache.eof,
+          rate: cache.rate
+        });
+      } catch (e) {
+        log('__bplayerMpvState 抛错: ' + e);
+      }
+    }
     forwardToShim();
   }
 
@@ -1331,4 +1344,3 @@
     mpv: bridge
   };
 })(window);
-

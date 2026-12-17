@@ -17,6 +17,7 @@ mod autostart;
 mod blocking;
 mod hostwnd;
 mod ipc;
+mod native_danmaku;
 mod open_file;
 mod proc;
 
@@ -532,6 +533,10 @@ struct MpvInner {
     /// mpv 画面是否被前端藏起来了（离开播放页时藏，否则最后一帧会挂在首页下面）。
     video_hidden: bool,
     alive: bool,
+    /// 原生 DComp 弹幕层；与宿主窗口绑定，重建/退出时必须先于宿主销毁。
+    overlay: Option<native_danmaku::Overlay>,
+    /// 原生层不可用的原因（环境变量禁用 / DComp 初始化失败）；前端据此回退 Web 层。
+    overlay_error: Option<String>,
     /// 最近一次初始化失败原因：命令层拿它解释「为什么不能用」，别只报「未初始化」。
     last_error: Option<String>,
 }
@@ -542,19 +547,23 @@ impl MpvState {
     /// 把子进程/IPC 从锁里 take 出来再 kill —— 等 mpv 退出要几百毫秒，拿着锁等会把
     /// 同时收尾的其它命令一起卡住。
     fn shutdown(&self) {
-        let (proc, ipc, host) = {
+        let (proc, ipc, host, overlay) = {
             let mut st = lock_inner(&self.inner);
             st.alive = false;
+            st.overlay_error = None;
             (
                 st.proc.take(),
                 st.ipc.take(),
                 std::mem::take(&mut st.host_hwnd),
+                st.overlay.take(),
             )
         };
         if let Some(mut proc) = proc {
             proc.kill(ipc.as_deref());
         }
         drop(ipc);
+        // 先停掉原生渲染线程并解除 DComp 对该 HWND 的绑定，再销毁宿主窗口。
+        drop(overlay);
         if host != 0 {
             let _ = hostwnd::destroy(host);
         }
@@ -869,15 +878,17 @@ fn spawn_state_push(app: AppHandle, inner: Arc<Mutex<MpvInner>>, generation: u64
 /// 真正拉起 mpv 的那一段（调用方必须持有 `MpvState::init_lock`）。
 fn mpv_init_impl(app: &AppHandle, inner: &Arc<Mutex<MpvInner>>) -> Result<(), String> {
     // 1) 旧实例清场：看门狗判死之后用户重开，state 里可能还留着半死的 proc/ipc。
-    let (old_proc, old_ipc) = {
+    let (old_proc, old_ipc, old_overlay) = {
         let mut st = lock_inner(inner);
         st.alive = false;
-        (st.proc.take(), st.ipc.take())
+        st.overlay_error = None;
+        (st.proc.take(), st.ipc.take(), st.overlay.take())
     };
     if let Some(mut proc) = old_proc {
         proc.kill(old_ipc.as_deref());
     }
     drop(old_ipc);
+    drop(old_overlay);
 
     // 2) 宿主子窗口：还在就复用，不在就主线程重建。
     let host = {
@@ -893,6 +904,12 @@ fn mpv_init_impl(app: &AppHandle, inner: &Arc<Mutex<MpvInner>>) -> Result<(), St
         st.host_hwnd = host;
         st.generation += 1;
         (st.generation, st.video_hidden)
+    };
+    // 原生弹幕层失败不能拖垮视频：失败原因落库给前端，让弹幕回退 WebView2。
+    let overlay_init = if native_danmaku::enabled() {
+        Some(native_danmaku::Overlay::create(host))
+    } else {
+        None
     };
     // 沿用上一代的可见性：初始化失败后重试时，不要把用户已经藏起来的画面又弹出来。
     if video_hidden {
@@ -933,10 +950,24 @@ fn mpv_init_impl(app: &AppHandle, inner: &Arc<Mutex<MpvInner>>) -> Result<(), St
     }
 
     // 6) 状态落库 + 起看门狗与状态推流。
+    let (overlay, overlay_error) = match overlay_init {
+        Some(Ok(overlay)) => {
+            let (cw, ch) = hostwnd::client_size(host);
+            overlay.resize(cw, ch);
+            (Some(overlay), None)
+        }
+        Some(Err(e)) => (None, Some(format!("原生弹幕层初始化失败：{e}"))),
+        None => (
+            None,
+            Some("原生弹幕层已禁用（BPLAYER_NATIVE_DANMAKU）".to_string()),
+        ),
+    };
     {
         let mut st = lock_inner(inner);
         st.proc = Some(proc);
         st.ipc = Some(mpv_ipc);
+        st.overlay = overlay;
+        st.overlay_error = overlay_error;
         st.alive = true;
         st.last_error = None;
     }
@@ -1285,7 +1316,12 @@ fn mpv_set_video_rect_impl(
     let rect = (x, y, w.max(0), h.max(0));
     if rect != old_rect {
         hostwnd::set_rect(host, rect.0, rect.1, rect.2, rect.3)?;
-        lock_inner(inner).rect = rect;
+        let mut st = lock_inner(inner);
+        st.rect = rect;
+        if let Some(overlay) = &st.overlay {
+            let (cw, ch) = hostwnd::client_size(host);
+            overlay.resize(cw, ch);
+        }
     }
     // 每次布局都重新压一次 z-order：WebView2 重建容器窗口时新窗口会插到兄弟窗口
     // 下面（P0 实测），不重新压会给视频盖住 UI。已经是底层时这一步无副作用。
@@ -1520,6 +1556,10 @@ pub fn run() {
             mpv_set_aspect_override,
             mpv_set_video_rotate,
             mpv_screenshot,
+            native_danmaku::mpv_native_status,
+            native_danmaku::mpv_native_queue,
+            native_danmaku::mpv_native_style,
+            native_danmaku::mpv_native_sync,
             ui_ready,
             window_set_fullscreen
         ])

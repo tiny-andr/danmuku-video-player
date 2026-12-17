@@ -380,7 +380,9 @@
   }
   .art-danmuku {
     contain: layout;
-  }</style>
+  }
+  /* 原生弹幕层接管时整棵 Web 弹幕树退出合成；插件仍保留 visible 状态供控制栏开关使用。 */
+  body.bplayer-native-danmaku .art-danmuku { display: none !important; }</style>
 <!-- mpv 播放层（P1）：native-timeline.js = 假 <video> 垫片（时间轴/事件），
      native-player.js = 接线层（window.DesktopNativePlayer / window.DesktopMpv）。
      必须排在下面那个主 IIFE 之前：createPlayer 构造 Artplayer 时要用它们。
@@ -1113,6 +1115,269 @@
     return art && art.plugins && art.plugins.artplayerPluginDanmuku;
   }
 
+  /* ------------------------------------------------------------------ *
+   * 原生弹幕层桥（DirectComposition/D2D，在 mpv 宿主子窗口上方、WebView2 下方）。
+   * 数据源仍是 danmakuQueue() 算出的当前 ±180s 窗口；原生层只负责画，
+   * 解析、屏蔽、去重、密度和样式设定全部沿用现有 JS 管线。
+   * ------------------------------------------------------------------ */
+  var nativeDanmaku = {
+    checked: false,
+    checking: false,
+    available: false,
+    active: false,
+    reason: '',
+    serial: Promise.resolve(),
+    styleKey: '',
+    lastSyncKey: '',
+    lastState: null
+  };
+
+  function nativeDanmakuInvoke(cmd, args) {
+    var T = window.__TAURI__;
+    if (!T || !T.core || typeof T.core.invoke !== 'function') {
+      return Promise.reject(new Error('Tauri 不可用'));
+    }
+    return T.core.invoke(cmd, args || {});
+  }
+
+  function nativeDanmakuEnqueue(cmd, args) {
+    nativeDanmaku.serial = nativeDanmaku.serial.then(function () {
+      if (!nativeDanmaku.active) return null;
+      return nativeDanmakuInvoke(cmd, args);
+    }).catch(function (err) {
+      nativeDanmakuDisable('原生弹幕层调用失败：' + String(err));
+    });
+    return nativeDanmaku.serial;
+  }
+
+  function nativeDanmakuDisable(reason) {
+    nativeDanmaku.available = false;
+    nativeDanmaku.reason = reason || nativeDanmaku.reason || '';
+    if (!nativeDanmaku.active) {
+      document.body.classList.remove('bplayer-native-danmaku');
+      return;
+    }
+    nativeDanmaku.active = false;
+    document.body.classList.remove('bplayer-native-danmaku');
+    try {
+      Promise.resolve(nativeDanmakuInvoke('mpv_native_sync', {
+        time: 0, playing: false, rate: 1, active: false
+      })).catch(function () {});
+    } catch (e) {}
+    var p = danmakuPlugin();
+    if (p && art) {
+      try { applyDanmaku(); } catch (e) {}
+    }
+  }
+
+  function nativeDanmakuColor(value) {
+    if (typeof value === 'number' && isFinite(value)) return value & 0xFFFFFF;
+    var s = String(value == null ? '' : value).replace(/^#/, '');
+    if (/^[0-9a-fA-F]{6}$/.test(s)) return parseInt(s, 16) & 0xFFFFFF;
+    if (/^[0-9a-fA-F]{3}$/.test(s)) {
+      s = s.charAt(0) + s.charAt(0) + s.charAt(1) + s.charAt(1) + s.charAt(2) + s.charAt(2);
+      return parseInt(s, 16) & 0xFFFFFF;
+    }
+    return 0xFFFFFF;
+  }
+
+  function nativeDanmakuStyleFromPlugin(p) {
+    var o = (p && p.option) || {};
+    var h = (art && art.template && art.template.$player && art.template.$player.clientHeight) || 0;
+    var fs = Number(o.fontSize);
+    if (typeof o.fontSize === 'string' && /%$/.test(o.fontSize) && h > 0) {
+      fs = h * (parseFloat(o.fontSize) || 10) / 100;
+    }
+    if (!(fs > 0)) fs = 25;
+    if (h > 0) fs = Math.min(h, Math.max(12, fs));
+    fs = Math.round(fs);
+    var opacity = Number(o.opacity);
+    if (!isFinite(opacity)) opacity = 1;
+    if (opacity > 1) opacity = opacity / 100;
+    opacity = Math.max(0, Math.min(1, opacity));
+    var rate = (art && Number(art.playbackRate)) || 1;
+    if (!(rate > 0)) rate = 1;
+    var speed = Number(o.speed);
+    if (!(speed > 0)) speed = 20;
+    if (o.synchronousPlayback) speed = speed / rate;
+    var marginTop = 0.01;
+    var marginBottom = 0.25;
+    var m = o.margin;
+    if (m && m.length >= 2) {
+      var top = m[0];
+      var bottom = m[1];
+      if (typeof top === 'string' && /%$/.test(top)) marginTop = (parseFloat(top) || 0) / 100;
+      else if (h > 0) marginTop = (Number(top) || 0) / h;
+      if (typeof bottom === 'string' && /%$/.test(bottom)) marginBottom = (parseFloat(bottom) || 0) / 100;
+      else if (h > 0) marginBottom = (Number(bottom) || 0) / h;
+    }
+    marginTop = Math.max(0, Math.min(0.9, marginTop));
+    marginBottom = Math.max(0, Math.min(0.9, marginBottom));
+    return {
+      fontSize: fs,
+      opacity: opacity,
+      speed: speed,
+      marginTop: marginTop,
+      marginBottom: marginBottom,
+      modes: (o.modes && o.modes.length !== undefined) ? o.modes.slice() : [0, 1, 2],
+      antiOverlap: o.antiOverlap !== false
+    };
+  }
+
+  function nativeDanmakuSendStyle(p) {
+    if (!nativeDanmaku.active || !p) return;
+    var style = nativeDanmakuStyleFromPlugin(p);
+    var key = JSON.stringify(style);
+    if (key === nativeDanmaku.styleKey) return;
+    nativeDanmaku.styleKey = key;
+    nativeDanmakuEnqueue('mpv_native_style', { style: style });
+  }
+
+  function nativeDanmakuSendWindow(t) {
+    if (!nativeDanmaku.active) return [];
+    var raw = danmakuWindowQueue(t);
+    var items = [];
+    for (var i = 0; i < raw.length; i++) {
+      var d = raw[i];
+      if (!d) continue;
+      var txt = String(d.text == null ? '' : d.text);
+      if (!txt) continue;
+      var start = Number(d.time);
+      if (!isFinite(start)) continue;
+      items.push({
+        text: txt,
+        start: start,
+        mode: (d.mode === 0 || d.mode === 1 || d.mode === 2) ? d.mode : 0,
+        color: nativeDanmakuColor(d.color)
+      });
+    }
+    debugQueue = raw;
+    nativeDanmakuEnqueue('mpv_native_queue', { items: items });
+    return raw;
+  }
+
+  function nativeDanmakuSyncNow(state) {
+    if (!nativeDanmaku.active || !art) return;
+    var p = danmakuPlugin();
+    if (!p) return;
+    var time = Number(state && state.time);
+    if (!isFinite(time)) time = 0;
+    var playing = !!(state && !state.paused && !state.eof);
+    var rate = Number(state && state.rate);
+    if (!(rate > 0)) rate = 1;
+    var visible = p.option.visible !== false;
+    var key = time.toFixed(3) + '|' + (playing ? 1 : 0) + '|' + rate + '|' + (visible ? 1 : 0);
+    if (key === nativeDanmaku.lastSyncKey) return;
+    nativeDanmaku.lastSyncKey = key;
+    nativeDanmakuEnqueue('mpv_native_sync', {
+      time: time, playing: playing, rate: rate, active: visible
+    });
+  }
+
+  // 给 native-player.js 的状态推送调用：每 250ms 的真实 mpv 时钟是原生层的校准源。
+  function nativeDanmakuOnMpvState(state) {
+    if (!nativeDanmaku.active) return;
+    nativeDanmaku.lastState = state;
+    nativeDanmakuSyncNow(state);
+  }
+
+  // Artplayer 的即時事件（播放/暂停/seek）用垫片当前值先推一次，不等下一拍 mpv 状态。
+  function nativeDanmakuKickSync() {
+    if (!nativeDanmaku.active || !art) return;
+    var st = {
+      time: Number(art.currentTime) || 0,
+      paused: !!art.paused,
+      eof: false,
+      rate: Number(art.playbackRate) || 1
+    };
+    nativeDanmaku.lastState = st;
+    nativeDanmakuSyncNow(st);
+  }
+
+  function nativeDanmakuOnConfig() {
+    if (!nativeDanmaku.active) return;
+    var p = danmakuPlugin();
+    if (!p) return;
+    nativeDanmakuSendStyle(p);
+    nativeDanmakuKickSync();
+  }
+
+  function nativeDanmakuSetActive(active) {
+    if (active) {
+      if (nativeDanmaku.active) return;
+      nativeDanmaku.active = true;
+      nativeDanmaku.available = true;
+      nativeDanmaku.reason = '';
+      document.body.classList.add('bplayer-native-danmaku');
+      var p = danmakuPlugin();
+      if (!p || !art) return;
+      nativeDanmaku.styleKey = '';
+      nativeDanmaku.lastSyncKey = '';
+      // 清空插件构造时自带的列表：原生接管后不再让 Web 层每帧扫描/改 DOM。
+      try {
+        p.config({ danmuku: [] });
+        p.load();
+      } catch (e) {}
+      debugQueue = [];
+      nativeDanmakuSendStyle(p);
+      nativeDanmakuSendWindow(Number(art.currentTime) || 0);
+      nativeDanmakuKickSync();
+    } else {
+      nativeDanmaku.available = false;
+      if (!nativeDanmaku.active) {
+        document.body.classList.remove('bplayer-native-danmaku');
+        return;
+      }
+      nativeDanmaku.active = false;
+      document.body.classList.remove('bplayer-native-danmaku');
+      try {
+        Promise.resolve(nativeDanmakuInvoke('mpv_native_sync', {
+          time: 0, playing: false, rate: 1, active: false
+        })).catch(function () {});
+      } catch (e) {}
+      if (danmakuPlugin() && art) {
+        try { applyDanmaku(); } catch (e) {}
+      }
+    }
+  }
+
+  function nativeDanmakuInit() {
+    if (!mpvLayer() || !art) return;
+    if (nativeDanmaku.checked || nativeDanmaku.checking) return;
+    nativeDanmaku.checking = true;
+    // 状态回来前先压住 DOM 弹幕；否则插件构造函数自带的列表会先起动画。
+    document.body.classList.add('bplayer-native-danmaku');
+    var done = function (available, reason) {
+      nativeDanmaku.checking = false;
+      nativeDanmaku.checked = true;
+      nativeDanmaku.available = !!available;
+      nativeDanmaku.reason = reason || '';
+      if (available) nativeDanmakuSetActive(true);
+      else nativeDanmakuSetActive(false);
+    };
+    try {
+      nativeDanmakuInvoke('mpv_native_status').then(function (st) {
+        done(st && st.available, st && st.reason);
+      }, function (err) {
+        done(false, String(err));
+      });
+    } catch (e) {
+      done(false, String(e));
+    }
+  }
+
+  window.__bplayerMpvState = nativeDanmakuOnMpvState;
+  window.__bplayerNativeDanmaku = function () {
+    return {
+      checked: nativeDanmaku.checked,
+      available: nativeDanmaku.available,
+      active: nativeDanmaku.active,
+      reason: nativeDanmaku.reason,
+      styleKey: nativeDanmaku.styleKey,
+      lastSyncKey: nativeDanmaku.lastSyncKey
+    };
+  };
+
   function createPlayer(url) {
     var option = defaultDanmakuOption();
     var saved = loadSavedConfig();
@@ -1188,9 +1453,13 @@
 
     art.on('control', function (show) { if (show) refreshNextControl(); });
     art.on('seek', scheduleDanmakuFlush);
+    art.on('play', nativeDanmakuKickSync);
+    art.on('pause', nativeDanmakuKickSync);
+    art.on('seek', nativeDanmakuKickSync);
     art.on('artplayerPluginDanmuku:config', function (opt) {
       saveConfig(opt);
       reapplyDanmakuIfSpanChanged();
+      nativeDanmakuOnConfig();
     });
     art.on('artplayerPluginDanmuku:loaded', function (q) { debugQueue = q; });
     art.on('video:ended', function () { if (window.__BplayerNext) window.__BplayerNext(); });
@@ -1210,6 +1479,7 @@
       });
       v.addEventListener('seeking', scheduleDanmakuFlushOnSeek);
     }
+    nativeDanmakuInit();
   }
 
   var currentVideoName = '';
@@ -1336,6 +1606,16 @@
     var gen = ++danmakuWindowGen;
     danmakuWindowAnchor = t;
     danmakuAppliedSpan = danmakuOnScreenSeconds();
+    if (nativeDanmaku.active) {
+      nativeDanmakuSendStyle(p);
+      nativeDanmakuSendWindow(t);
+      if (typeof onLoaded === 'function') {
+        Promise.resolve().then(function () {
+          if (gen === danmakuWindowGen && danmakuPlugin() === p && art) onLoaded();
+        }).catch(function () {});
+      }
+      return;
+    }
     applyingDanmaku = true;
     var loading;
     try {
@@ -1376,6 +1656,11 @@
   // 播放速度 / 「同步视频速度」开关 / 倍速变化后，同屏去重窗口跟着变：只在真的变了时重装。
   function reapplyDanmakuIfSpanChanged() {
     if (applyingDanmaku) return;   // p.config() 同步发出的 config 事件，防自触发成死循环
+    nativeDanmakuKickSync();
+    if (nativeDanmaku.active) {
+      var np = danmakuPlugin();
+      if (np) nativeDanmakuSendStyle(np);
+    }
     var span = danmakuOnScreenSeconds();
     if (Math.abs(span - danmakuAppliedSpan) < 0.0001) return;
     applyDanmaku();
@@ -1390,6 +1675,7 @@
     function land() {
       var at = Number(art && art.currentTime) || 0;
       if (Math.abs(at - now) >= 1) return;   // 加载期间又跳走了，不在旧落点补
+      if (nativeDanmaku.active) return;      // 原生层靠 sync 的媒体时钟重新落点
       if (typeof p.seekTo === 'function') p.seekTo(at);
       else if (typeof p.reset === 'function') p.reset();
     }

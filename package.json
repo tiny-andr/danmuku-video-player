@@ -12,6 +12,7 @@
     "test:next": "node tests/next-control.mjs",
     "test:folder": "node tests/folder-autoplay.mjs",
     "test:subtitle": "node tests/subtitle-panel.mjs",
+    "test:native": "node tests/native-danmaku.mjs",
     "tauri": "tauri"
   },
   "devDependencies": {
