@@ -126,18 +126,24 @@
      控制条(.art-bottom 的渐变)、弹幕层、面板的底色保持不动，那些本来就在画面上。 */
   #player .art-video-player { background-color: transparent; }
   #player .art-video { background-color: transparent; }
-  /* mpv 通路不能走浏览器原生全屏：WebView2 进入 HTML 全屏后会变成不透明黑层，
-     盖住底下的 mpv 宿主子窗口（有声音、有弹幕，但整屏黑）。改由 Tauri 把主窗口
-     切成原生全屏后，页面自己把播放区铺满视口：藏掉工具栏/信息栏，stage 提到最上层。
+   /* mpv 通路不能走浏览器原生全屏：WebView2 进入 HTML 全屏后会变成不透明黑层，
+     盖住底下的 mpv 宿主子窗口（有声音、有弹幕，但整屏黑）。标准全屏改由 Tauri 把主窗口
+     切成原生全屏；窗口全屏（与 1.3.6 WebView2 里的 Artplayer fullscreenWeb 对齐）只铺满
+     应用客户区，由 body.bplayer-web-fs 把 stage 提到视口并藏掉应用自己的顶栏/信息栏，
+     Artplayer 的 .art-fullscreen-web 仍负责播放器和它自带控制栏铺满。
      不能动 #pageBg 的 clip-path —— 底下宿主窗口正是靠它挖的洞透出来的；只把底色换黑，
      全屏时上下黑边就是纯黑。 */
   body.bplayer-native-fs .toolbar,
-  body.bplayer-native-fs .infobar { display: none; }
-  body.bplayer-native-fs .stage {
+  body.bplayer-native-fs .infobar,
+  body.bplayer-web-fs .toolbar,
+  body.bplayer-web-fs .infobar { display: none; }
+  body.bplayer-native-fs .stage,
+  body.bplayer-web-fs .stage {
     position: fixed; inset: 0; z-index: 1; width: 100vw; height: 100vh;
     border: 0; border-radius: 0; box-shadow: none;
   }
-  body.bplayer-native-fs #pageBg { background: #000; }
+  body.bplayer-native-fs #pageBg,
+  body.bplayer-web-fs #pageBg { background: #000; }
   .placeholder {
     position: absolute; inset: 0; z-index: 5; cursor: pointer; text-align: center;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
@@ -1397,6 +1403,14 @@
     art = new Artplayer({
       container: $('player'),
       url: '',
+      i18n: {
+        // Artplayer 的 mergeDeep 从空对象开始合并，覆盖项必须放在语言键下面；
+        // 写成顶层 'Web Fullscreen' 不会改到 zh-cn 语言表，tooltip 仍是“网页全屏”。
+        'zh-cn': {
+          'Web Fullscreen': '窗口全屏',
+          'Exit Web Fullscreen': '退出窗口全屏'
+        }
+      },
       volume: isMobile ? 1 : 0.5,
       fullscreen: true,
       fullscreenWeb: !isMobile,
@@ -1433,21 +1447,29 @@
     applySubtitleStyle();
 
     // mpv 的宿主子窗口是独立 Win32 窗口，不会跟着 DOM 走：窗口尺寸、原生全屏、
-    // 网页全屏（塞进 body）、元数据（此刻才知道真实画面宽高）、Artplayer 自己的
-    // resize 都要重算一次矩形。fit 切换走 applyFitMode 里的直接调用。
+    // 元数据（此刻才知道真实画面宽高）、Artplayer 自己的 resize 都要重算一次矩形。
+    // 窗口全屏（fullscreenWeb）只铺满播放器自己的程序窗口，绝不能调 Tauri 原生全屏。
+    // mpv 分支的 #player 被 .stage 的 overflow 裁切，单靠 Artplayer 的 .art-fullscreen-web
+    // 无法像 1.3.6 WebView2 版那样盖住应用顶栏；这里加 body 类把 stage 提到视口并藏掉
+    // 应用自带的 toolbar/infobar，Artplayer 自带的 .art-controls 控制栏保持原样可见。
+    // fit 切换走 applyFitMode 里的直接调用。
     window.addEventListener('resize', function () {
-    // 拖拽缩放：先按容器撑满（无缝隙），停手 220ms 后再收紧到可见画面框。
-    mpvDragSizing = true;
-    if (mpvDragTimer) clearTimeout(mpvDragTimer);
-    mpvDragTimer = setTimeout(function () {
-      mpvDragSizing = false;
-      mpvDragTimer = null;
+      // 拖拽缩放：先按容器撑满（无缝隙），停手 220ms 后再收紧到可见画面框。
+      mpvDragSizing = true;
+      if (mpvDragTimer) clearTimeout(mpvDragTimer);
+      mpvDragTimer = setTimeout(function () {
+        mpvDragSizing = false;
+        mpvDragTimer = null;
+        syncMpvRect();
+      }, 220);
       syncMpvRect();
-    }, 220);
-    syncMpvRect();
-  });
+    });
     art.on('fullscreen', syncMpvRect);
-    art.on('fullscreenWeb', syncMpvRect);
+    art.on('fullscreenWeb', function (on) {
+      if (on) document.body.classList.add('bplayer-web-fs');
+      else document.body.classList.remove('bplayer-web-fs');
+      syncMpvRect();
+    });
     art.on('video:loadedmetadata', syncMpvRect);
     art.on('resize', syncMpvRect);
 

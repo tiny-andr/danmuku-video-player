@@ -275,7 +275,9 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 - **样式与布局**：`native_danmaku.rs` 校验并 clamp 字号、边距、模式 mask；`overlay_core.cpp` 使用 DWrite 字体回退链（SimHei / Microsoft YaHei UI 等），固定 30 号在 4K 下偏小，因此前端按窗口高度换算字号（范围 16–96）；**没有**在素材里改普通字幕轨或 mpv 的 `sub-*` 属性。普通字幕仍由 mpv/libass 独立显示，两者可同时存在（真机与 IPC `sub-text` 已验证）。
 - **队列清洗**：Rust 侧丢弃空文本/非有限时间/越界 mode，换行变空格、去控制字符、单条截 512 UTF-16、总量上限 2,000,000 单元 / 50,000 条，按 `start` 排序后交给 C++；颜色取低 24 位 RGB。C++ 侧按 `[t-duration, t]` 取出、按 mode 分车道（滚动 0 / 顶部 1 / 底部 2），同屏量受前端密度和窗口控制。
 - **窗口与生命周期**：`lib.rs` 的 `MpvInner` 持有 `Overlay`；`mpv_init_impl` 在宿主窗口创建后 `Overlay::create(host)`，失败把原因写入 `overlay_error`；`MpvState::shutdown` 先 drop overlay 再销毁宿主窗口，`Drop` 调 `bplayer_overlay_destroy` 停止渲染线程并 join。`mpv_set_video_rect_impl` 每次更新宿主矩形后调用 `overlay.resize(client_size(host))`。C++ 以 `CreateTargetForHwnd(host_hwnd, TRUE)` 绑定 topmost DirectComposition 目标，渲染线程独占设备/线程，UI/mpv 线程只持锁改状态。
-- **验证**：`npm run test:native` 钉住颜色/样式换算、队列字段、状态同步去重；`npm run test:seek` 覆盖窗口化分支；真机冒烟见 `H:\tmp\bplayer-native-exp\notes\` 与 `H:\Project\Bplayer\research\danmaku-native-overlay-implementation.md`（原生标签、普通字幕共存、暂停/拖动/倍速/全屏、禁用回退、静音测试）。
+- **车道稳定性**：纯算法在 `src-tauri/native/overlay_lanes.h`（`planDanmakuLanes`），C++ 在 `overlay_core.cpp::ensureLaneAssignments` 里缓存每个队列条目的既定车道，只有样式/尺寸签名变化或队列真的换了才重算。队列窗口滚动或跳播时，仍在屏的条目按 `(start, mode, text)` 多重匹配沿用原车道；之前已丢弃的条目继续是 -1（不会中途补出来）。**严禁每帧重新挑道**：否则前一条飞走释放车道后，后面的条目会整条上移/下移，用户可见“上蹿下跳”。
+- **头文件改动必须触发重建**：`build.rs` 对 `overlay_core.cpp`、`overlay_api.h`、`overlay_lanes.h` 都发 `cargo:rerun-if-changed`。只改 `overlay_lanes.h` 而漏掉它时，Cargo 不会重新编译 C++ 静态库，exe 会静默留着旧车道逻辑；换新头文件后确认 exe 时间戳变化，必要时 touch `overlay_core.cpp`。
+- **验证**：`npm run test:native` 钉住颜色/样式换算、队列字段、状态同步去重；`npm run test:lanes` 编译 `overlay_lanes.h` 单测（入场定道、窗口滚动沿用、丢弃不冒头、固定/滚动互斥、重复 key）；`npm run test:seek` 覆盖窗口化分支；`npm run test:fullscreen` 覆盖标准全屏、窗口全屏不调原生全屏而走 `bplayer-web-fs` 铺满且不藏 Artplayer 控制栏、i18n 文案。真机冒烟见 `H:\tmp\bplayer-native-exp\notes\` 与 `H:\Project\Bplayer\research\danmaku-native-overlay-implementation.md`（原生标签、普通字幕共存、暂停/拖动/倍速、标准全屏与窗口全屏、禁用回退、静音测试）。
 
 ## 4. 构建与验证
 
@@ -312,11 +314,13 @@ npm run test:next       # 控制栏下一集按钮：挂载、禁用、点击穿
 npm run test:folder     # 打开文件夹自动开播决策 folderStartIndex
 npm run test:subtitle   # 字幕面板：无保存/位置/说明，改动与重置即保存，延时不落盘，mpv sub-pos 95/100，自动挂载优先级/手动令牌，设置弹窗无旧说明页脚
 npm run test:native     # 原生弹幕桥：颜色/样式换算、窗口队列字段、外推时钟同步与去重
+npm run test:lanes      # 原生车道纯 C++ 算法：入场定道、窗口滚动沿用、丢弃不冒头、固定互斥
+npm run test:fullscreen # 标准全屏走 Tauri 原生全屏；窗口全屏走 bplayer-web-fs 铺满程序窗口并重算宿主矩形
 ```
 
 改了 mpv 的 `ended` → 重播/换集路径后，静态测试不够：用短演示片确认 `replayCurrent()`（`currentTime=0; play()`）能再触发一次 `ended`，且上一部片的 EOF 残留不会误触发下一集。
 
-前端那批「从 `index.html` 抠真函数跑」的脚本在 `H:\tmp\bplayer-audit\`（**不入库**，属临时资产，系统清理可能删掉）——**P3 删掉旧链路后，涉及探测/转码/流式/PGS/字幕 blob 的脚本（a2..a10、b1、b4 里的一部分）已随被测函数一起失效，不要再跑**。有效的只剩 `syntax-check.mjs`、`toast-stack-test.mjs`、`b2-fit-mode-test.mjs`（videoPictureBox 部分）、`b3-resume-test.mjs`、`contract-check.mjs`，以及 `mpv-fullscreen-test.mjs`（从 index.html 抠全屏桥函数、用假 DOM/CDP 桩验原生全屏切换、假 `fullscreenElement`、Esc 退出与幂等）。改前端后至少跑 `syntax-check.mjs` + `node --check src/native-player.js`。
+前端那批「从 `index.html` 抠真函数跑」的脚本在 `H:\tmp\bplayer-audit\`（临时资产，系统清理可能删掉）；`tests/mpv-fullscreen.mjs` 已把全屏桥回归纳入仓库（标准全屏、窗口全屏、Esc、i18n 文案）。改前端后至少跑 `npm run test:fullscreen`、`syntax-check.mjs` + `node --check src/native-player.js`。
 
 ## 5. 硬性约束（都是踩过的坑）
 
@@ -332,7 +336,7 @@ npm run test:native     # 原生弹幕桥：颜色/样式换算、窗口队列�
 **弹幕队列必须按时间窗口注入，全量喂给插件会每帧扫全片（2026-11-19 真片实测）**：用户拿一部 143 分钟、**61566 条**弹幕的片子（`All.Wishes.Come.True.2026.2160p...mkv`）测出来弹幕"走两步停一步"，而 mpv 画面不掉帧（开/关弹幕时 mpv 8 秒丢帧 24 vs 23，几乎一样）—— 卡的只有 WebView 这层。根因在弹幕插件 `update()`：它每帧遍历自己的 `wait`/`ready`/`emit` 三个状态数组，全量注入时等于每帧扫 61566 条，实测**每帧 JS 5–21ms、rAF 从 165fps 掉到 86fps**。修法是 `applyDanmaku()` 只注入**当前时间窗口**（`danmakuWindowSlice`：`[t-180s, t+180s]`），播放中每 150 秒滚一次窗口重新 `p.load()`，插件内部常驻 2–3 千条。**这不是"截断"**：全量仍留在 `danmakuList` 里，任意时间点都能看到该时段的弹幕（用户明确否决过"按顺序截断前 N 条"的做法 —— 那样只有片头有弹幕）。参考 B 站官方接口同样是分段加载：`x/v2/dm/web/seg.so`，`segment_index` 按 **6 分钟**一包、**每包上限 6000 条**（见 bilibili-API-collect 的 `danmaku_proto.md`），不是把整片弹幕一次下发。滚动 reload 会让屏幕上正在飞的弹幕闪一下，这是窗口化的必然代价，用"2.5 分钟闪一帧"换"每帧卡 10ms"。
 **弹幕卡顿＝垫片时钟只有 4 Hz（2026-11-19 用户实测）**：`DesktopNativeTimeline.create()` 默认 `mode: 'interval'`，`currentTime` 每 250 ms 才跳一次；弹幕插件按它逐帧取时间，表现是「走两步停一步」（老版本用真 `<video>`，时间轴是浏览器逐帧推进的，所以没这问题）。**必须传 `mode: 'raf'` + `pollHz: 4` + `extrapolate: true`**：每帧用「锚点 + 墙钟 × 倍速」外推、250 ms 拉真实值校准。验收判据：连采 60 个 rAF 帧，`currentTime` 变化帧数应 > 55、最大单帧跳变 < 16 ms（修复前是 60 帧里只有 ~4 次变化）。
 
-**原生弹幕层的边界（DirectComposition，2026-12-17 实机验证）**：覆盖层绑定到 `BplayerMpvHost` 宿主窗口；DComp target 的 `topmost=TRUE` 不能省，`false` 会被 mpv 的视频子窗口整个盖住。覆盖层必须在宿主创建之后、且与宿主同进程；C++ 线程自己建 D3D11/D2D1/DComp 设备，每次 `Draw` 都要 `BeginDraw/EndDraw` 并 `Present(1,0)`，只画弹幕字形，透明处不填背景，否则会遮挡视频或形成全屏黑层。**前端先在 JS 做完屏蔽/去重/密度/窗口**，原生层不再抽样，否则相对 DOM 会多出重复或超密弹幕；激活时清空插件 `danmuku` 队列并切掉 `.art-danmuku`，否则 DOM 和原生弹幕会双份显示。`BPLAYER_NATIVE_DANMAKU=0` 时必须能完整回退 DOM（实测 `.art-danmuku` 恢复 `display:block` 且插件有队列）。原生层不接管普通字幕、不依赖 libass 动画，暂停/拖动/倍速通过 `mpv_native_sync` 墙钟外推 + `play/pause/seek` 事件，不要改回 mpv `osd-overlay`（外部 overlay 在 mpv 0.42 只随视频帧重绘，4K HDR 实测最高约 23–28 更新/秒，60 Hz 面板也上不去）。
+**原生弹幕层的边界（DirectComposition，2026-12-17 实机验证）**：覆盖层绑定到 `BplayerMpvHost` 宿主窗口；DComp target 的 `topmost=TRUE` 不能省，`false` 会被 mpv 的视频子窗口整个盖住。覆盖层必须在宿主创建之后、且与宿主同进程；C++ 线程自己建 D3D11/D2D1/DComp 设备，每次 `Draw` 都要 `BeginDraw/EndDraw` 并 `Present(1,0)`，只画弹幕字形，透明处不填背景，否则会遮挡视频或形成全屏黑层。**前端先在 JS 做完屏蔽/去重/密度/窗口**，原生层不再抽样，否则相对 DOM 会多出重复或超密弹幕；激活时清空插件 `danmuku` 队列并切掉 `.art-danmuku`，否则 DOM 和原生弹幕会双份显示。`BPLAYER_NATIVE_DANMAKU=0` 时必须能完整回退 DOM（实测 `.art-danmuku` 恢复 `display:block` 且插件有队列）。原生层不接管普通字幕、不依赖 libass 动画，暂停/拖动/倍速通过 `mpv_native_sync` 墙钟外推 + `play/pause/seek` 事件，不要改回 mpv `osd-overlay`（外部 overlay 在 mpv 0.42 只随视频帧重绘，4K HDR 实测最高约 23–28 更新/秒，60 Hz 面板也上不去）。**原生弹幕车道只能入场时定一次**：`planDanmakuLanes` 返回后 C++ 缓存并固定，窗口滚动时沿用旧条目车道、丢弃项保持 -1；不要为了“避让”每帧重选，否则前条离场会让后条整体跳行。**窗口全屏（Artplayer `fullscreenWeb`，按钮文案「窗口全屏」）只铺满应用程序窗口，绝不能调 Tauri 原生全屏**：原生全屏是标准全屏的路，会把整个显示器占掉。它必须与 1.3.6 的 WebView2 版一样盖住应用顶栏/信息栏：mpv 分支的 `#player` 在 `.stage` 里被 `overflow` 裁切，只让 Artplayer 给 `.art-video-player` 加 `.art-fullscreen-web` 不够（视频只铺满 stage，顶栏/信息栏和旧尺寸仍露着）。前端 `art.on('fullscreenWeb', ...)` 必须增删 `body.bplayer-web-fs`：CSS 把 `.stage` 提为 `position:fixed; inset:0; width:100vw; height:100vh; z-index:1`，藏 **应用自己的** `.toolbar`/`.infobar`，`#pageBg` 换黑但保留 clip-path 挖洞，然后 `syncMpvRect()` 重算宿主矩形。**不要隐藏 Artplayer 的 `.art-controls`/`.art-bottom`**：播放器自带控制栏（进度条/暂停/音量/弹幕设置等）是 1.3.6 窗口全屏里要保留的部分；之前的错误是误把应用顶栏 `.toolbar` 当成 Artplayer 控制栏，删掉 `bplayer-web-fs` 后用户实测退回“顶栏/信息栏仍在”的旧样子。标准全屏（原生）仍走自己的 `bplayer-native-fs`，与 `bplayer-web-fs` 各自独立。Artplayer 的 i18n 覆盖**必须放到 `'zh-cn'` 语言键下**：它的 `mergeDeep` 从空对象开始，顶层写 `'Web Fullscreen'` 不会改到语言表，tooltip 仍是旧文案。
 
 **同屏去重不能用插件的 `beforeVisible` 钩子做**：`beforeVisible` 返回 false 只是这一帧不显示，条目仍留在 ready 池里每帧重试，前一条飞走后又会晚点冒出来。必须在装进插件前（`dedupeOnScreen`）直接不进队列；`option.filter` 也只判一次、被拒条目仍留 wait 池。去重与窗口化的唯一入口是 `danmakuQueue()`，密度面板统计和真实注入不能各算一遍。
 
@@ -376,6 +380,8 @@ npm run test:native     # 原生弹幕桥：颜色/样式换算、窗口队列�
 **收敛段（done / stop / error）最容易漏，且漏得对称**：2026-11-18 的工程控制论评审扫出 9 处 P0/P1，全部集中在"回路的最后一步"——done 归属确认、stop 的状态复位、error 的收尾。规律是：**同一个受控状态有多条退出路径时，清理往往只写在其中一条上**（ended 复位续播令牌而 stop 不复位；换片清了菜单而停止没清；字幕选择变了而异步回调不校验归属）。加任何"进入"逻辑时，先数一遍这个状态有几条退出路径，再逐条写清理 —— 不对称就是缺陷。
 **声明级 fail-closed ≠ 代码级 fail-closed**：写「绝不静默」这类承诺时，把承诺对应的**每个分支**过一遍（尤其 `if let Some(x)` 无 else 的静默旁路），并配一条单元测试钉住；没测试的承诺通常已经有洞。
 **默认值会掩盖状态**：给「已收尾 / 未收尾」塞一个看起来合理的默认值（比如固定时长兜底）会让两种状态无法区分：收尾判断恒假（死代码）+ 兜底逻辑误伤合法长值。要区分就用哨兵（`f64::INFINITY`）并在每个出口显式收敛，不要用「看起来合理的默认值」。
+
+**research/ 只归 main**：研究报告只在主工作树 `H:/Project/Bplayer`（固定检出 `main`）里写和提交。**禁止在主工作树里 `git checkout` / `git switch` 到其他分支**；要开发其他分支，一律另开工作树（`git -C H:/Project/Bplayer worktree add H:/Project/Bplayer-<名字> <分支>`），别在主目录和 `Bplayer-native` 之外再借 `Bplayer` 切分支。此前报告先在 `mpv-engine` 提交、又搬到不存在的 `research-docs` 工作树、最后才回到 `main`，每次切分支 `research/` 都会在目录里消失或被带着走 —— 不要重演。其他分支的工作树不创建、不提交 `research/` 下的文件。
 
 **发版**：GitHub Release / tag / 上传资产要**每轮单独拿同意**，跟 git push 是两个独立的门。版本号要同时改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处。
 

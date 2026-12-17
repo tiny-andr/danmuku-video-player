@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -37,6 +38,7 @@
 #include <vector>
 
 #include "overlay_api.h"
+#include "overlay_lanes.h"
 
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
@@ -394,7 +396,7 @@ public:
                 continue;
             }
 
-            bool drewText = active && drawFrame(t, width, height, *style, *queue, lastDrawnActive);
+            bool drewText = active && drawFrame(t, width, height, *style, queue, lastDrawnActive);
             if (!active) drawEmpty();
             lastDrawnActive = active && drewText;
             lastDrawnSizeW = width;
@@ -418,6 +420,10 @@ public:
         if (dcompTarget_) dcompTarget_->SetRoot(nullptr);
         if (dcomp_) dcomp_->Commit();
         layouts_.clear();
+        assignedQueue_.reset();
+        assignedLanes_.clear();
+        laneHistory_.clear();
+        hasLaneState_ = false;
         textFormat_.Reset();
         fillBrush_.Reset();
         outlineBrush_.Reset();
@@ -446,6 +452,116 @@ private:
         float x = 0.0f;
         float y = 0.0f;
     };
+
+    struct LaneKey {
+        double start = 0.0;
+        uint32_t mode = 0;
+        std::wstring text;
+        bool operator<(const LaneKey& o) const {
+            if (start != o.start) return start < o.start;
+            if (mode != o.mode) return mode < o.mode;
+            return text < o.text;
+        }
+    };
+
+    bool laneGeometry(const Style& style, int height, float& usableTop, float& usableBottom,
+                      int& lanes, float& laneHeight) const {
+        float H = static_cast<float>(height);
+        usableTop = clampFloat(style.marginTop, 0.0f, 0.9f) * H;
+        usableBottom = H - clampFloat(style.marginBottom, 0.0f, 0.9f) * H;
+        if (usableBottom - usableTop < 2.0f) return false;
+        float nominalLane = std::max(4.0f, style.fontSize * 1.125f + 2.0f);
+        lanes = static_cast<int>((usableBottom - usableTop) / nominalLane);
+        lanes = std::max(1, std::min(64, lanes));
+        laneHeight = (usableBottom - usableTop) / static_cast<float>(lanes);
+        return true;
+    }
+
+    bool laneStyleMatches(const Style& style, int width, int height) const {
+        return hasLaneState_ && laneW_ == width && laneH_ == height &&
+               laneFont_ == style.fontSize && laneSpeed_ == style.speedSeconds &&
+               laneMarginTop_ == style.marginTop && laneMarginBottom_ == style.marginBottom &&
+               laneModesMask_ == style.modesMask && laneAntiOverlap_ == style.antiOverlap;
+    }
+
+    // 车道在入场时一次性确定，后续帧只按这条固定车道计算坐标。队列每 150 秒滚动替换时，
+    // 仍留在新窗口里的旧条目沿用原车道（含“已丢弃”的 -1），既不会跳行也不会中途补出。
+    void ensureLaneAssignments(const std::shared_ptr<const std::vector<QueueItem>>& queuePtr,
+                               const Style& style, int width, int height) {
+        if (!queuePtr) return;
+        const std::vector<QueueItem>& queue = *queuePtr;
+        bool sameStyle = laneStyleMatches(style, width, height);
+        if (sameStyle && assignedQueue_ == queuePtr) return;
+
+        bool preserve = sameStyle && assignedQueue_ && !assignedQueue_->empty() && !queue.empty() &&
+                        !laneHistory_.empty();
+        if (!preserve) laneHistory_.clear();
+
+        float usableTop = 0.0f, usableBottom = 0.0f, laneHeight = 0.0f;
+        int lanes = 0;
+        if (!laneGeometry(style, height, usableTop, usableBottom, lanes, laneHeight)) {
+            assignedLanes_.assign(queue.size(), -1);
+            laneHistory_.clear();
+            assignedQueue_ = queuePtr;
+            hasLaneState_ = false;
+            return;
+        }
+        (void)usableTop;
+        (void)usableBottom;
+        (void)laneHeight;
+
+        const double duration = static_cast<double>(style.speedSeconds);
+        std::vector<bplayer::LaneInput> inputs(queue.size());
+        std::vector<LaneKey> keys(queue.size());
+        std::map<LaneKey, size_t> used;
+        size_t matched = 0;
+        for (size_t i = 0; i < queue.size(); ++i) {
+            const QueueItem& item = queue[i];
+            keys[i].start = item.start;
+            keys[i].mode = item.mode;
+            keys[i].text = item.text;
+            inputs[i].start = item.start;
+            inputs[i].mode = static_cast<int>(item.mode);
+            std::shared_ptr<TextLayout> layout;
+            if (item.mode <= 2 && (style.modesMask & (1u << item.mode)) != 0) {
+                layout = getLayout(item.text);
+            }
+            if (layout && layout->width > 0.0f && layout->height > 0.0f) {
+                inputs[i].eligible = true;
+                inputs[i].width = layout->width;
+            }
+            if (preserve) {
+                auto hit = laneHistory_.find(keys[i]);
+                if (hit != laneHistory_.end()) {
+                    size_t ord = used[keys[i]]++;
+                    if (ord < hit->second.size()) {
+                        inputs[i].fixedLane = hit->second[ord];
+                        ++matched;
+                    }
+                }
+            }
+        }
+        if (matched == 0) {
+            for (bplayer::LaneInput& in : inputs) in.fixedLane = -2;
+        }
+        std::vector<int> planned = bplayer::planDanmakuLanes(
+            inputs, lanes, duration, static_cast<float>(width), style.antiOverlap);
+        laneHistory_.clear();
+        for (size_t i = 0; i < planned.size(); ++i) {
+            laneHistory_[keys[i]].push_back(planned[i]);
+        }
+        assignedLanes_ = std::move(planned);
+        assignedQueue_ = queuePtr;
+        laneW_ = width;
+        laneH_ = height;
+        laneFont_ = style.fontSize;
+        laneSpeed_ = style.speedSeconds;
+        laneMarginTop_ = style.marginTop;
+        laneMarginBottom_ = style.marginBottom;
+        laneModesMask_ = style.modesMask;
+        laneAntiOverlap_ = style.antiOverlap;
+        hasLaneState_ = true;
+    }
 
     bool chooseFont() {
         // Bplayer 的弹幕插件 CSS 依次是 SimHei / Microsoft JhengHei / Arial。
@@ -590,26 +706,14 @@ private:
         endFrame();
     }
 
-    bool canShareLane(const std::vector<Placed>& placed, int index,
-                      const QueueItem& cand, const TextLayout& layout,
-                      double t, double duration, float width) const {
-        const Placed& a = placed[static_cast<size_t>(index)];
-        bool aScroll = a.item->mode == 0;
-        bool bScroll = cand.mode == 0;
-        if (!aScroll || !bScroll) return false;
-        // 两条都是滚动弹幕：只在“现在这一刻”不重叠不够，后面的追赶也要算。
-        // 轨迹相对速度恒定，最小间距只在两个端点之一取得，因此检查 now 与两者结束时刻即可。
-        auto gapAt = [&](double tt) {
-            double xa = width - (tt - a.item->start) / duration * (width + a.layout->width);
-            double xb = width - (tt - cand.start) / duration * (width + layout.width);
-            return xb - (xa + a.layout->width);
-        };
-        double endT = std::min(a.item->start + duration, cand.start + duration);
-        return gapAt(t) >= -0.5 && gapAt(endT) >= -0.5;
-    }
-
     bool drawFrame(double t, int width, int height, const Style& style,
-                   const std::vector<QueueItem>& queue, bool hadContent) {
+                   const std::shared_ptr<const std::vector<QueueItem>>& queuePtr,
+                   bool hadContent) {
+        if (!queuePtr) {
+            if (hadContent) drawEmpty();
+            return false;
+        }
+        const std::vector<QueueItem>& queue = *queuePtr;
         if (queue.empty() || style.opacity <= 0.001f || style.speedSeconds <= 0.05f) {
             if (hadContent) drawEmpty();
             return false;
@@ -628,27 +732,20 @@ private:
         }
 
         float W = static_cast<float>(width);
-        float H = static_cast<float>(height);
-        float usableTop = clampFloat(style.marginTop, 0.0f, 0.9f) * H;
-        float usableBottom = H - clampFloat(style.marginBottom, 0.0f, 0.9f) * H;
-        if (usableBottom - usableTop < 2.0f) {
+        float usableTop = 0.0f, usableBottom = 0.0f, laneHeight = 0.0f;
+        int lanes = 0;
+        if (!laneGeometry(style, height, usableTop, usableBottom, lanes, laneHeight)) {
             if (hadContent) drawEmpty();
             return false;
         }
-        float nominalLane = std::max(4.0f, style.fontSize * 1.125f + 2.0f);
-        int lanes = static_cast<int>((usableBottom - usableTop) / nominalLane);
-        lanes = std::max(1, std::min(64, lanes));
-        float laneHeight = (usableBottom - usableTop) / static_cast<float>(lanes);
+        ensureLaneAssignments(queuePtr, style, width, height);
         float outlineWidth = std::max(1.0f, style.fontSize * 0.065f);
         float alpha = clampFloat(style.opacity, 0.0f, 1.0f);
 
         std::vector<Placed> placed;
         placed.reserve(endIdx - beginIdx);
-        std::vector<std::vector<int>> laneOccupants(static_cast<size_t>(lanes));
-        int roundRobin = 0;
-
-        // 按开始时间升序分配车道：已入场者保持原道，新入场者找空道。
-        // 由于每帧都从同一有序候选集算起，结果是确定性的，不会左右跳道。
+        // 车道已经在 ensureLaneAssignments 里按入场顺序固定；这里只取结果绘制，
+        // 绝不能每帧重新挑道，否则前一条离场后后一条会整体跳到更靠前的车道。
         for (size_t idx = beginIdx; idx < endIdx; ++idx) {
             const QueueItem& item = queue[idx];
             if (item.mode > 2 || (style.modesMask & (1u << item.mode)) == 0) continue;
@@ -663,40 +760,9 @@ private:
                 if (x + layout->width <= 0.0f) continue;
             }
 
-            int chosen = -1;
-            if (!style.antiOverlap) {
-                chosen = roundRobin % lanes;
-                ++roundRobin;
-            } else if (item.mode == 2) {
-                for (int lane = lanes - 1; lane >= 0; --lane) {
-                    bool ok = true;
-                    for (int occupant : laneOccupants[static_cast<size_t>(lane)]) {
-                        if (!canShareLane(placed, occupant, item, *layout, t, duration, W)) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (ok) {
-                        chosen = lane;
-                        break;
-                    }
-                }
-            } else {
-                for (int lane = 0; lane < lanes; ++lane) {
-                    bool ok = true;
-                    for (int occupant : laneOccupants[static_cast<size_t>(lane)]) {
-                        if (!canShareLane(placed, occupant, item, *layout, t, duration, W)) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (ok) {
-                        chosen = lane;
-                        break;
-                    }
-                }
-            }
-            if (chosen < 0) continue;
+            if (idx >= assignedLanes_.size()) continue;
+            int chosen = assignedLanes_[idx];
+            if (chosen < 0 || chosen >= lanes) continue;
 
             Placed p;
             p.item = &item;
@@ -711,8 +777,6 @@ private:
                 p.x = (W - layout->width) * 0.5f;
             }
             p.y = laneTop + (laneHeight - layout->height) * 0.5f;
-            int placedIndex = static_cast<int>(placed.size());
-            laneOccupants[static_cast<size_t>(chosen)].push_back(placedIndex);
             placed.push_back(std::move(p));
         }
 
@@ -771,6 +835,19 @@ private:
     int targetW_ = 0;
     int targetH_ = 0;
     std::unordered_map<std::wstring, std::shared_ptr<TextLayout>> layouts_;
+    std::shared_ptr<const std::vector<QueueItem>> assignedQueue_;
+    std::vector<int> assignedLanes_;
+    // 当前队列上一轮的车道结果，用 (start,mode,text) 多重匹配到滚动替换的新队列。
+    std::map<LaneKey, std::vector<int>> laneHistory_;
+    bool hasLaneState_ = false;
+    int laneW_ = 0;
+    int laneH_ = 0;
+    float laneFont_ = 0.0f;
+    float laneSpeed_ = 0.0f;
+    float laneMarginTop_ = 0.0f;
+    float laneMarginBottom_ = 0.0f;
+    uint32_t laneModesMask_ = 0;
+    bool laneAntiOverlap_ = true;
 };
 
 struct Overlay {
