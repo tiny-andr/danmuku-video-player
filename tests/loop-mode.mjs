@@ -123,5 +123,41 @@ check('手动 空列表 → -1', manualNextIndex('list', 0, 0, 0), -1);
 check('手动 当前片不在列表里 → -1', manualNextIndex('list', -1, 3, 0), -1);
 check('手动 cur 越界 → -1', manualNextIndex('list', 3, 3, 0), -1);
 
+// ---- 设置存档：mpv 版在旧 v5（只有 fit）上升 v6 加 loop，并兼容 main 的带 loop v5 ----
+{
+  const isFitModeSrc = extractFn(src, 'isFitMode');
+  const isFitMode = new Function(`${isFitModeSrc}\nreturn isFitMode;`)();
+  const loadSrc = extractFn(src, 'loadAppSettings');
+  const saveSrc = extractFn(src, 'saveAppSettings');
+  const mk = (raw) => {
+    const store = { value: raw, writes: [] };
+    const localStorage = {
+      getItem() { return store.value; },
+      setItem(_k, v) { store.writes.push(JSON.parse(v)); store.value = v; },
+    };
+    const appSettings = { fit: 'contain', loop: 'list' };
+    const api = new Function(
+      'localStorage', 'appSettings', 'SETTINGS_KEY', 'SETTINGS_VER', 'isFitMode', 'isLoopMode',
+      `${isFitModeSrc}\n${loadSrc}\n${saveSrc}\nreturn { load: loadAppSettings, save: saveAppSettings };`
+    )(localStorage, appSettings, 'bplayer_settings', 6, isFitMode, isLoopMode);
+    return { store, appSettings, api };
+  };
+  const load = (raw) => { const t = mk(raw); t.api.load(); return t.appSettings; };
+  check('v6 读 fit + loop', load(JSON.stringify({ fit: 'cover', loop: 'shuffle', ver: 6 })), { fit: 'cover', loop: 'shuffle' });
+  check('main 的 v5 带 loop 也保留', load(JSON.stringify({ fit: 'fill', loop: 'one', ver: 5 })), { fit: 'fill', loop: 'one' });
+  check('mpv 旧 v5 只有 fit → loop 默认列表', load(JSON.stringify({ fit: 'cover', ver: 5 })), { fit: 'cover', loop: 'list' });
+  check('v4 只有 fit → loop 默认列表', load(JSON.stringify({ fit: 'fill', ver: 4 })), { fit: 'fill', loop: 'list' });
+  check('坏 loop 回落默认', load(JSON.stringify({ fit: 'cover', loop: 'off', ver: 6 })), { fit: 'cover', loop: 'list' });
+  check('坏 fit 回落默认', load(JSON.stringify({ fit: 'stretch', loop: 'one', ver: 6 })), { fit: 'contain', loop: 'one' });
+  check('损坏 JSON 全部默认', load('{bad'), { fit: 'contain', loop: 'list' });
+  {
+    const t = mk('{}');
+    t.appSettings.fit = 'cover';
+    t.appSettings.loop = 'shuffle';
+    t.api.save();
+    check('保存写 fit + loop + ver 6', t.store.writes.at(-1), { fit: 'cover', loop: 'shuffle', ver: 6 });
+  }
+}
+
 console.log(failed ? `\n${failed} 条断言失败` : '\n全部通过');
 process.exit(failed ? 1 : 0);

@@ -6,21 +6,22 @@
 
 ## 功能
 
-- 视频与同目录同名 `.xml` / `.json` 弹幕自动配对，兼容 B 站导出的弹幕格式
-- 字幕：自动挂载同目录外挂 `.srt` / `.ass` / `.vtt`（GBK 自动识别），MKV 内嵌文本字幕按需后台抽取；📝 菜单可切换来源，PGS 图形字幕不支持（菜单中标注）
-- 拖入文件夹即生成剧集播放列表，点击换集、播完自动下一集
-- 弹幕参数可调（按类型屏蔽、防重叠、透明度、显示区域、字号、速度），屏蔽词表改完立即生效
+- **MKV / HEVC / DTS / TrueHD / AC-3 直接播**，内置 mpv 解码，不转码、不落盘、不改原文件
+- 内嵌字幕（含 PGS 位图与 ASS 特效）由播放器直接渲染，字号 / 颜色 / 描边 / 延迟都可调
+- 视频与同目录同名 `.xml` / `.json` 弹幕自动配对，兼容 B 站导出格式；弹幕参数可调，屏蔽词即时生效
+- 拖入文件夹即生成剧集播放列表，换集连播、断点续播、记住播放位置
 
 ## 运行要求
 
-Windows 10 / 11，需要 WebView2 运行时。
+Windows 10 / 11（x64），需要 WebView2 运行时。
 
 ## 构建
 
-需要 Node.js 18+ 和 Rust 工具链。
+需要 Node.js 18+ 和 Rust 工具链。mpv 运行时（约 120 MB）不在仓库里，首次构建前先拉取：
 
 ```powershell
 npm install
+pwsh -NoProfile -File scripts/fetch-mpv.ps1   # 固定 URL + SHA256，已存在则跳过
 npm run build
 ```
 
@@ -30,8 +31,9 @@ npm run build
 
 ## 许可证
 
-[MIT](LICENSE)
+GPL-3.0-or-later。安装包内含预编译的 mpv（链接 GPL 版 FFmpeg），整包按 GPLv3 分发；第三方组件与对应源码获取方式见 `src-tauri/resources/licenses/THIRD-PARTY.md`。
 
 ## 致谢
 
-- [ArtPlayer](https://github.com/zhw2590582/ArtPlayer) — 播放器内核与弹幕/字幕/音轨插件
+- [mpv](https://mpv.io/) — 解码、音频与字幕渲染内核
+- [ArtPlayer](https://github.com/zhw2590582/ArtPlayer) — 界面层与弹幕插件

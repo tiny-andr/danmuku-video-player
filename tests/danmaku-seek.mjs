@@ -81,6 +81,14 @@ function makeCtx(opts = {}) {
       get playbackRate() { return ctx.rate; },
     };
     function danmakuPlugin() { return ctx.plugin; }
+    // mpv 版的 scheduleDanmakuFlush 走 danmakuCatchUpOnSeek（窗口内直接补、窗口外先重装）。
+    // 这一组旧判据只关心「什么时候该补」，所以这里用 main 的直接补场口径当桩；
+    // mpv 的窗口重装/异步等待另见本文件后半段。
+    function danmakuCatchUpOnSeek(p, now) {
+      if (!p) return;
+      if (typeof p.seekTo === 'function') p.seekTo(now);
+      else if (typeof p.reset === 'function') p.reset();
+    }
     function setTimeout(fn) { ctx.pending = fn; return 1; }
     function clearTimeout() { ctx.pending = null; }
     ${body}
@@ -275,6 +283,124 @@ function makeCtx(opts = {}) {
   const d4 = { time: 96, $skipFrac: 0, $skipRest: 0, $skipAt: 0 };
   refitFn(mkPlugin(100, 10), d4);
   check('refit: 普通弹幕不被改写', [d4.$skipFrac, d4.$skipRest], [0, 0]);
+}
+
+/* ================================================================== *
+ * 三、mpv 窗口版：全片先屏蔽→去重→密度，再切 ±180s；窗口外先 load 完再补场
+ * ================================================================== */
+function makeWindowCtx(list = []) {
+  const calls = [];
+  const resolvers = [];
+  const state = {
+    list, calls, now: 0, rate: 1,
+    nativeDanmaku: { active: false },
+    plugin: {
+      option: { speed: 20, synchronousPlayback: false },
+      config(opt) { calls.push(['config', opt.danmuku.map((d) => d.text)]); },
+      load() { calls.push(['load']); return new Promise((resolve) => { resolvers.push(resolve); }); },
+      seekTo(t) { calls.push(['seekTo', t]); },
+      reset() { calls.push(['reset']); },
+    },
+  };
+  const names = ['danmakuKey', 'dedupeOnScreen', 'danmakuOnScreenSeconds', 'danmakuQueue', 'danmakuWindowQueue', 'danmakuLoadWindow', 'danmakuCatchUpOnSeek'];
+  const body = names.map((n) => extractFn(src, n)).join('\n');
+  const factory = new Function('ctx', `
+    var DANMAKU_HALF_WINDOW = 180;
+    var blockState = { enabled: false, words: '', dedupe: true };
+    var danmakuList = ctx.list;
+    var danmakuWindowAnchor = -99999, danmakuWindowGen = 0, danmakuAppliedSpan = -1, applyingDanmaku = false;
+    var art = { get currentTime() { return ctx.now; }, get playbackRate() { return ctx.rate; } };
+    var nativeDanmaku = ctx.nativeDanmaku;
+    function danmakuPlugin() { return ctx.plugin; }
+    function nativeDanmakuSendStyle(p) { ctx.calls.push(['nativeStyle', p.option.speed]); }
+    function nativeDanmakuSendWindow(t) { ctx.calls.push(['nativeWindow', t]); }
+    function filterDanmaku(list) { ctx.calls.push(['filter']); return list; }
+    function densityFilter(list) { ctx.calls.push(['density', list.length]); return list; }
+    ${body}
+    return {
+      queue: danmakuQueue, windowQueue: danmakuWindowQueue,
+      loadWindow: danmakuLoadWindow, catchUp: danmakuCatchUpOnSeek,
+      get anchor() { return danmakuWindowAnchor; },
+      get gen() { return danmakuWindowGen; },
+    };
+  `);
+  return { state, calls, resolvers, api: factory(state), finishLast: async () => { resolvers.pop()(); await Promise.resolve(); await Promise.resolve(); } };
+}
+const D2 = (time, text) => ({ time, text });
+
+{
+  // 全片队列先在整份列表上去重再切窗口：跨文本插入的重复也会被去掉，
+  // 窗口边界不重新起算去重基准。顺序必须是 filter → dedupe → density。
+  const { state, api } = makeWindowCtx([D2(2, 'x'), D2(3, 'y'), D2(4, 'x'), D2(600, 'z')]);
+  state.calls.length = 0;
+  check('mpv：窗口内同文跨其他文本仍去重', api.windowQueue(2).map((d) => d.text), ['x', 'y']);
+  check('mpv：窗口切片来自全片去重结果', api.windowQueue(600).map((d) => d.text), ['z']);
+  check('mpv：队列顺序 filter→dedupe→density（density 收到去重后的 3 条）',
+    state.calls.slice(0, 2), [['filter'], ['density', 3]]);
+}
+
+{
+  // 落点在窗口外：先 config/load，load 完成前不 seekTo；完成后补正确落点。
+  const { state, calls, api, finishLast } = makeWindowCtx([D2(600, 'far'), D2(700, 'near')]);
+  state.now = 650;
+  api.catchUp(state.plugin, 650);
+  check('mpv：窗口外先重装（config + load）',
+    calls.filter((c) => c[0] === 'config' || c[0] === 'load'), [['config', ['far', 'near']], ['load']]);
+  check('mpv：load 完成前不 seekTo', calls.some((c) => c[0] === 'seekTo'), false);
+  await finishLast();
+  check('mpv：load 完成后 seekTo 落点', calls[calls.length - 1], ['seekTo', 650]);
+}
+
+{
+  // 落点在当前窗口内：直接补场，不重装窗口。
+  const { state, calls, api, finishLast } = makeWindowCtx([D2(0, 'a'), D2(600, 'b')]);
+  state.now = 650;
+  api.catchUp(state.plugin, 650);
+  await finishLast();
+  const n = calls.length;
+  state.now = 700;
+  api.catchUp(state.plugin, 700);
+  check('mpv：窗口内不 config/load，直接 seekTo', calls.slice(n), [['seekTo', 700]]);
+}
+
+{
+  // 连续跳两次：第一次晚到的 load 完成后不能拿旧落点补场。
+  const { state, calls, api, resolvers } = makeWindowCtx([D2(600, 'a'), D2(900, 'b')]);
+  state.now = 600;
+  api.catchUp(state.plugin, 600);
+  state.now = 900;
+  api.catchUp(state.plugin, 900);
+  resolvers[0](); await Promise.resolve(); await Promise.resolve();
+  check('mpv：旧 load 完成后不补旧落点', calls.some((c) => c[0] === 'seekTo' && c[1] === 600), false);
+  resolvers[1](); await Promise.resolve(); await Promise.resolve();
+  check('mpv：最新 load 完成后补最新落点', calls[calls.length - 1], ['seekTo', 900]);
+}
+
+{
+  // 原生层接管时，换窗口只下发原生队列，不再让 Web 插件 config/load/seekTo。
+  const { state, calls, api } = makeWindowCtx([D2(600, 'far'), D2(700, 'near')]);
+  state.nativeDanmaku.active = true;
+  state.now = 650;
+  api.catchUp(state.plugin, 650);
+  check('原生：窗口外只下发原生队列', calls.filter((c) => c[0] === 'config' || c[0] === 'load' || c[0] === 'seekTo'), []);
+  check('原生：窗口外下发 style + window', calls.filter((c) => c[0] === 'nativeStyle' || c[0] === 'nativeWindow').length, 2);
+  await Promise.resolve(); await Promise.resolve();
+  check('原生：load 完成回调不调用 Web seekTo', calls.some((c) => c[0] === 'seekTo'), false);
+  state.calls.length = 0;
+  api.catchUp(state.plugin, 700);
+  await Promise.resolve(); await Promise.resolve();
+  check('原生：窗口内不重装、不调用 Web seekTo（由 sync 重新落点）',
+    calls.filter((c) => c[0] === 'nativeWindow' || c[0] === 'seekTo' || c[0] === 'config' || c[0] === 'load'), []);
+}
+
+{
+  // load 期间用户又挪了位置：落点已变，不再按旧 now 补。
+  const { state, calls, api, finishLast } = makeWindowCtx([D2(600, 'a')]);
+  state.now = 600;
+  api.catchUp(state.plugin, 600);
+  state.now = 601;
+  await finishLast();
+  check('mpv：load 期间位置变了就不补', calls.some((c) => c[0] === 'seekTo'), false);
 }
 
 if (failed) {

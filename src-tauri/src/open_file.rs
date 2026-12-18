@@ -30,7 +30,7 @@ pub struct PendingOpen(pub Mutex<Option<String>>);
 /// 取一次待打开的文件（取完即清空）。
 ///
 /// 锁中毒不能跟着 panic：持锁方只做「整体替换 Option」，不存在半个状态，
-/// 所以取内部值继续用（与 pgs_render 的 lock_doc 同一套理由）。
+/// 所以取内部值继续用（与 `lib.rs` 里 `lock_inner` 同一套理由）。
 #[tauri::command]
 pub fn take_open_file(state: State<'_, PendingOpen>) -> Option<String> {
     state.0.lock().unwrap_or_else(|e| e.into_inner()).take()

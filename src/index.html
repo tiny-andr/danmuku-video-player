@@ -14,15 +14,13 @@
     --muted: #9aa1b0;
   }
   * { box-sizing: border-box; }
+  /* mpv 的画面是 WebView **底下**的独立 Win32 子窗口：页面只要画了像素就盖住它。
+     所以 html/body 一律透明，整屏渐变底图挪到 #pageBg 单独一层，播放时在它上面
+     挖一个「视频矩形」的洞，让 mpv 透出来。 */
+  html, body { background: transparent; }
   body {
     margin: 0;
     overflow: hidden;
-    background:
-      radial-gradient(1100px 560px at 88% -12%, rgba(123, 92, 255, .16), transparent 62%),
-      radial-gradient(900px 520px at -12% 28%, rgba(251, 114, 153, .10), transparent 60%),
-      radial-gradient(1000px 680px at 50% 112%, rgba(0, 161, 214, .09), transparent 62%),
-      var(--bg);
-    background-attachment: fixed;
     color: var(--text);
     font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
   }
@@ -101,12 +99,51 @@
   .pl-empty { padding: 20px; text-align: center; color: var(--muted); font-size: 12px; }
   .stage {
     position: relative; width: 100%; height: auto; flex: 1; min-height: 200px;
-    background: #000; border-radius: 12px; overflow: hidden; border: 1px solid var(--line);
+    /* 不能有实心底色：mpv 的宿主子窗口就在这一层下面，任何不透明像素都会盖住视频。
+       画面四周的「黑边」由 #pageBg 的深色渐变兜（它被挖掉的那块才是视频）。 */
+    background: transparent; border-radius: 12px; overflow: hidden; border: 1px solid var(--line);
     box-shadow: 0 24px 70px -28px rgba(251, 114, 153, .28), 0 14px 50px -24px rgba(123, 92, 255, .30);
   }
-  #player { width: 100%; height: 100%; }
+  #player { width: 100%; height: 100%; background: transparent; }
   /* 手动「下一集」：列表只有一集 / 当前片不在列表里时置灰，点了也不动作。 */
   .art-control.art-control-next.is-disabled { opacity: .32; cursor: default; }
+  /* 整屏渐变底图独立成一层：body 背景没法挖洞，它直接盖在 mpv 宿主子窗口上。
+     z-index:-1 让它落在所有内容之后；播放时由 syncMpvRect() 用 clip-path 在视频
+     矩形处挖洞（见 §5 的 mpv 几何说明）。 */
+  #pageBg {
+    position: fixed; inset: 0; z-index: -1; pointer-events: none;
+    background:
+      radial-gradient(1100px 560px at 88% -12%, rgba(123, 92, 255, .16), transparent 62%),
+      radial-gradient(900px 520px at -12% 28%, rgba(251, 114, 153, .10), transparent 60%),
+      radial-gradient(1000px 680px at 50% 112%, rgba(0, 161, 214, .09), transparent 62%),
+      var(--bg);
+  }
+  /* clip-path 的 path() 万一不可用时的兜底：播放期间整层隐藏（四周露出桌面，
+     但视频一定能透出来）。正常运行走的不是这条。 */
+  body.mpv-live #pageBg { display: none; }
+  /* Artplayer 根节点自带 background-color:#000（--art-background-color），
+     它会在 mpv 画面之上糊一整块黑 —— 必须盖成透明。
+     控制条(.art-bottom 的渐变)、弹幕层、面板的底色保持不动，那些本来就在画面上。 */
+  #player .art-video-player { background-color: transparent; }
+  #player .art-video { background-color: transparent; }
+   /* mpv 通路不能走浏览器原生全屏：WebView2 进入 HTML 全屏后会变成不透明黑层，
+     盖住底下的 mpv 宿主子窗口（有声音、有弹幕，但整屏黑）。标准全屏改由 Tauri 把主窗口
+     切成原生全屏；窗口全屏（与 1.3.6 WebView2 里的 Artplayer fullscreenWeb 对齐）只铺满
+     应用客户区，由 body.bplayer-web-fs 把 stage 提到视口并藏掉应用自己的顶栏/信息栏，
+     Artplayer 的 .art-fullscreen-web 仍负责播放器和它自带控制栏铺满。
+     不能动 #pageBg 的 clip-path —— 底下宿主窗口正是靠它挖的洞透出来的；只把底色换黑，
+     全屏时上下黑边就是纯黑。 */
+  body.bplayer-native-fs .toolbar,
+  body.bplayer-native-fs .infobar,
+  body.bplayer-web-fs .toolbar,
+  body.bplayer-web-fs .infobar { display: none; }
+  body.bplayer-native-fs .stage,
+  body.bplayer-web-fs .stage {
+    position: fixed; inset: 0; z-index: 1; width: 100vw; height: 100vh;
+    border: 0; border-radius: 0; box-shadow: none;
+  }
+  body.bplayer-native-fs #pageBg,
+  body.bplayer-web-fs #pageBg { background: #000; }
   .placeholder {
     position: absolute; inset: 0; z-index: 5; cursor: pointer; text-align: center;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
@@ -160,37 +197,8 @@
     cursor: pointer; font-family: inherit; pointer-events: auto;
   }
   .toast-close:hover { color: #fff; background: rgba(255, 255, 255, .16); }
-  /* 后台音轨转码的进度胶囊。2026-12-13：节点挪进 #stage 绝对定位，挂在画面右下角、控件
-     上方（bottom 留出控制栏 46px + 进度条 + 余量），不再用 position:fixed 压在窗口右下角的
-     「弹幕屏蔽」按钮上。字幕的「处理中」不再用胶囊（后端不发 subtitle 的 progress，胶囊上
-     只有一句文案，和左上角 toast 重复），交给 toast。
-     未显示的胶囊必须退出布局（display:none），淡入改用一次性动画补回来。 */
-  .pill-stack {
-    position: absolute; right: 16px; bottom: 72px;
-    display: flex; flex-direction: column-reverse; gap: 8px; align-items: flex-end;
-    z-index: 99;
-  }
-  .pill {
-    position: relative; display: none;
-    background: #232733; border: 1px solid var(--line); color: var(--text);
-    padding: 8px 14px; border-radius: 10px; font-size: 12px;
-  }
-  .pill.show {
-    display: block; pointer-events: auto; cursor: pointer;
-    animation: pill-in .25s ease both;
-  }
-  @keyframes pill-in { from { opacity: 0; } to { opacity: 1; } }
-  /* 悬浮提示：转码速度受磁盘读取限制的说明 */
-  .pill::after {
-    content: attr(data-tip);
-    position: absolute; right: 0; bottom: calc(100% + 8px);
-    background: rgba(20, 22, 28, .97); border: 1px solid var(--line);
-    border-radius: 8px; padding: 7px 11px;
-    font-size: 11px; line-height: 1.7; color: var(--muted);
-    white-space: pre; text-align: right;
-    opacity: 0; pointer-events: none; transition: opacity .15s ease; z-index: 100;
-  }
-  .pill:hover::after { opacity: 1; }
+  /* 浮层（续播条等）的一次性入场动画 */
+  @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
   /* ---- 加载信息条（行尾并入弹幕快捷开关） ---- */
   .infobar {
     display: flex; flex-wrap: wrap; gap: 10px 28px; align-items: center;
@@ -302,8 +310,6 @@
   .track-item.current { border-color: var(--accent); color: var(--accent); }
   .track-item .t-meta { color: var(--muted); font-size: 11px; margin-left: auto; flex: 0 0 auto; }
   .track-item.current .t-meta { color: var(--accent); }
-  .track-item.disabled { opacity: .45; cursor: default; }
-  .track-item.disabled:hover { border-color: var(--line); }
   /* ---- 字幕样式区（挂在字幕浮窗底部，复用既有外壳与控件观感，不另造一套表单） ---- */
   .sub-style {
     display: flex; flex-direction: column; gap: 8px;
@@ -349,7 +355,7 @@
     border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px;
     box-shadow: 0 18px 50px -20px rgba(0, 0, 0, .8);
     z-index: 40; font-size: 13px; color: var(--text);
-    animation: pill-in .22s ease both;
+    animation: fade-in .22s ease both;
   }
   .resume-bar[hidden] { display: none; }
   .resume-text { color: var(--muted); white-space: nowrap; }
@@ -367,9 +373,31 @@
   ::-webkit-scrollbar-track { background: var(--bg); }
   ::-webkit-scrollbar-thumb { background: #2a2e37; border-radius: 5px; border: 2px solid var(--bg); }
   ::-webkit-scrollbar-thumb:hover { background: var(--accent); }
-</style>
+
+  /* ---- 弹幕层的合成优化（4K 窗口下弹幕移动卡顿）----
+   * 插件给每条弹幕的 inline cssText 里带了 perspective: 500px 和 4 层 text-shadow，
+   * 弹幕一多（满屏 20+ 条）就是 20+ 个 4K 合成层的 4 层模糊阴影，核显合成带宽吃不住，
+   * 表现为「走两步停一步」（mpv 画面本身不掉帧，卡的只有 WebView 这层）。
+   * perspective 对纯 2D 位移没有作用，去掉；阴影从 4 层压到 1 层，视觉差异很小。
+   * contain:layout 让弹幕的增删不触发整页重排。 */
+  .art-danmuku > div {
+    perspective: none !important;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, .85) !important;
+  }
+  .art-danmuku {
+    contain: layout;
+  }
+  /* 原生弹幕层接管时整棵 Web 弹幕树退出合成；插件仍保留 visible 状态供控制栏开关使用。 */
+  body.bplayer-native-danmaku .art-danmuku { display: none !important; }</style>
+<!-- mpv 播放层（P1）：native-timeline.js = 假 <video> 垫片（时间轴/事件），
+     native-player.js = 接线层（window.DesktopNativePlayer / window.DesktopMpv）。
+     必须排在下面那个主 IIFE 之前：createPlayer 构造 Artplayer 时要用它们。
+     CSP script-src 'self' 允许本地脚本。 -->
+<script src="native-timeline.js"></script>
+<script src="native-player.js"></script>
 </head>
 <body>
+<div id="pageBg"></div>
 <div class="wrap">
   <div class="toolbar">
     <div class="field">
@@ -404,15 +432,13 @@
     </div>
     <!-- 提示容器：放在播放器里绝对定位（见 .toast-stack），弹在画面左上角而不是正中 -->
     <div class="toast-stack" id="toastStack"></div>
-    <!-- 后台处理胶囊：同样放在播放器里绝对定位（见 .pill-stack），挂在画面右下角、控件上方 -->
-    <div class="pill-stack" id="pillStack">
-      <div class="pill" id="pillAudio" data-tip="音轨转码速度取决于硬盘读取速度&#10;点击取消后台处理"></div>
-    </div>
   </div>
 
   <div class="infobar" id="infobar" hidden>
     <div class="info-item"><span class="info-k">时长</span><span class="info-v" id="infoDuration">—</span></div>
     <div class="info-item"><span class="info-k">分辨率</span><span class="info-v" id="infoRes">—</span></div>
+    <div class="info-item"><span class="info-k">音轨</span><span class="info-v" id="infoAudio">—</span></div>
+    <div class="info-item"><span class="info-k">当前音轨</span><span class="info-v" id="infoAudioName">—</span></div>
     <div class="info-item"><span class="info-k">视频大小</span><span class="info-v" id="infoSize">—</span></div>
     <div class="info-item"><span class="info-k">弹幕数量</span><span class="info-v accent" id="infoCount">—</span></div>
     <div class="info-item"><span class="info-k">弹幕解析</span><span class="info-v" id="infoParse">—</span></div>
@@ -456,7 +482,7 @@
       <button type="button" id="audioClose" title="关闭">✕</button>
     </div>
     <div id="audioTrackList"></div>
-    <div class="block-foot">点击切换音轨 · 首次切换需后台把该音轨转成 AAC 外挂音频</div>
+    <div class="block-foot">点击切换音轨（mpv 直接解码，不转码、不生成缓存文件）</div>
   </div>
 
   <div class="block-panel" id="subtitlePanel" hidden>
@@ -520,21 +546,12 @@
       <div class="settings-row">
         <label><input type="checkbox" id="optAutostart" /> 开机自动启动</label>
       </div>
-
-      <div class="settings-row">
-        <label><input type="checkbox" id="optAutoAudio" /> 自动转换不支持的音轨</label>
-      </div>
-
-      <div class="settings-row">
-        <label><input type="checkbox" id="optAutoSubtitle" /> 自动转换不支持的字幕</label>
-      </div>
-
       <div class="settings-ver" id="settingsVer">版本 —</div>
     </div>
   </div>
+
 <script src="vendor/artplayer.js"></script>
 <script src="vendor/artplayer-plugin-danmuku.js"></script>
-<script src="vendor/artplayer-plugin-audio-track.js"></script>
 <script>
 (function () {
   'use strict';
@@ -544,22 +561,17 @@
   var chipVideo = $('chipVideo');
   var chipDanmaku = $('chipDanmaku');
   var toastStackEl = $('toastStack');
-  var pillStackEl = $('pillStack');
-  // 只剩音轨一颗胶囊：字幕的「处理中」交给左上角 toast（见 .pill-stack 注释）
-  var pillEls = { audio: $('pillAudio') };
 
   var CONFIG_KEY = 'bplayer_danmaku_config';
   // 1.2.6：弹幕默认改为 极慢 / 同步速度 / 显示区域 1/4 / 不透明 100%，旧存档按新默认走一次
   var CONFIG_VER = 2;
 
-  /* ---- 应用设置（齿轮页）：音轨与字幕的自动转换都默认开 ---- */
+  /* ---- 应用设置（齿轮页）：画面适配 + 循环方式；音轨/字幕全由 mpv 直接处理，没有开关 ---- */
   var SETTINGS_KEY = 'bplayer_settings';
-  // 3：画面适配模式（fit）进存档。必须升版本号 —— 旧存档没有 fit 字段，
-  // 不升的话 localStorage 里的旧值会盖住新默认，老用户永远拿不到新的默认。
-  // 4：字幕自动转换改成默认开。
-  // 5：循环方式（loop）进存档。默认「列表循环」—— 以前播完最后一集就自动停，没有开关可调。
-  var SETTINGS_VER = 5;
-  var appSettings = { autoAudio: true, autoSubtitle: true, fit: 'contain', loop: 'list' };
+  // 6：在 mpv 版 v5（只有 fit）上加入循环方式。旧存档的 fit 照旧沿用，
+  // 新增的 loop 没有旧值可读，统一落到默认「列表循环」。
+  var SETTINGS_VER = 6;
+  var appSettings = { fit: 'contain', loop: 'list' };
 
   // 画面适配三档。contain 是唯一不变形的模式，所以是默认值：
   // 以前 `.art-video` 没有任何 object-fit 规则，浏览器初始值就是 fill ——
@@ -576,8 +588,7 @@
     return '适应';
   }
 
-  // 循环方式三档：决定「当前片播完之后去哪」。
-  // 默认列表循环（末集播完回到第一集）—— 旧行为是播完最后一集就停，没有开关可调。
+  // 循环方式三档：决定「当前片播完之后去哪」。默认列表循环（末集回到第一集）。
   var LOOP_MODES = [
     { value: 'list', label: '列表循环' },
     { value: 'one', label: '单集循环' },
@@ -623,8 +634,7 @@
 
   /* 打开文件夹后立刻自动播哪一集（纯函数，不碰 DOM / 不读全局状态，能离线单测）。
    * 有剧集就返回 0 —— 从第一集开始，和「点列表第一项」完全一致；
-   * 空目录 / 扫描失败返回 -1，调用方只显示空列表、不进播放态。
-   * 续播「继续 / 从头」提示由 desktopLoadVideo 内部照常处理，这里只决定进不进播放态。 */
+   * 空目录 / 扫描失败返回 -1，调用方只显示空列表、不进播放态。 */
   function folderStartIndex(episodes) {
     return episodes && episodes.length ? 0 : -1;
   }
@@ -632,41 +642,18 @@
   function loadAppSettings() {
     try {
       var c = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {};
-      // 5 版存档：四项都读。
-      if (c.ver === SETTINGS_VER) {
-        appSettings.autoAudio = !!c.autoAudio;
-        appSettings.autoSubtitle = !!c.autoSubtitle;
-        if (isFitMode(c.fit)) appSettings.fit = c.fit;   // 白名单：存档被改坏就回默认
-        if (isLoopMode(c.loop)) appSettings.loop = c.loop;
-        return;
+      // 6 版：画面适配 + 循环方式都读。3/4 版只迁 fit；5 版若带 loop（main）也保留，缺字段落到默认。
+      if (c.ver === SETTINGS_VER || c.ver === 5 || c.ver === 4 || c.ver === 3) {
+        if (isFitMode(c.fit)) appSettings.fit = c.fit; // 白名单：存档被改坏就回默认
+        // main 的 v5 已经带 loop；mpv 旧 v5 没有这个字段，校验失败就落到默认「列表循环」。
+        if ((c.ver === SETTINGS_VER || c.ver === 5) && isLoopMode(c.loop)) appSettings.loop = c.loop;
       }
-      // 4 版存档：用户真调过的三项照旧保留；循环方式这一版才加，落到新默认（列表循环）。
-      if (c.ver === 4) {
-        appSettings.autoAudio = !!c.autoAudio;
-        appSettings.autoSubtitle = !!c.autoSubtitle;
-        if (isFitMode(c.fit)) appSettings.fit = c.fit;
-        return;
-      }
-      // 3 版存档：存进去的 autoSubtitle=false 是当时的默认值，不是用户主动关的，
-      // 所以这一项让它落到新默认（开）；其余用户真的调过的设置（音轨、画面适配）照旧保留。
-      if (c.ver === 3) {
-        appSettings.autoAudio = !!c.autoAudio;
-        if (isFitMode(c.fit)) appSettings.fit = c.fit;
-        return;
-      }
-      // 更老的存档没有可迁移的字段：整体沿用新默认。
     } catch (e) { /* 配置损坏按默认值 */ }
   }
 
   function saveAppSettings() {
     try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify({
-        autoAudio: appSettings.autoAudio,
-        autoSubtitle: appSettings.autoSubtitle,
-        fit: appSettings.fit,
-        loop: appSettings.loop,
-        ver: SETTINGS_VER,
-      }));
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({ fit: appSettings.fit, loop: appSettings.loop, ver: SETTINGS_VER }));
     } catch (e) { /* 忽略持久化失败 */ }
   }
 
@@ -686,47 +673,35 @@
   ];
 
   var art = null;               // Artplayer 实例
-  var audioTrack = null;        // audio-track 插件接线（外挂音轨的 Audio 元素句柄）
   var danmakuList = [];         // 播放器格式弹幕数组
   var debugQueue = [];          // 插件内部队列引用（调试/验证用）
   var seekFlushTimer = null;    // seek 清屏防抖
-  // 上一次真的跳播的落点：同一落点 + 1.5 秒内连着来的 seek 事件只处理一次。
-  // 只比位置不比时间会写窄：补过一次 X 之后，过十分钟再拖回 X 会被当成「同一位置重复」
-  // 跳过，那一次既不重置也不补场（mybili 第一版就栽在这）。
-  var danmakuSeekAt = -1;
+  var danmakuSeekAt = -1;       // 上一次真正补场的落点（防同点重复补场）
   var danmakuSeekTs = 0;
   var danmakuTickAt = 0;        // 最近一次 timeupdate 的播放位置（判「是不是真跳」的基准）
 
-  // 原生 seeking 有两个来源，必须分开对待：
-  //   ① 用户点了进度条 / 用了快捷键 → 但这类已经由 art.on('seek') 单独接住了；
-  //   ② 播放大文件时解码跟不上、浏览器自己重新取一段数据 → 位置几乎没动，却会发 seeking。
-  // ②如果也按「跳播」处理，就会凭空补出一屏弹幕（用户观感：没碰进度条，弹幕突然成片出现）。
-  // 所以这里只在位置**真的变了**（超出正常播放推进的容差）时才当作跳播。
+  // 原生 seeking 有两个来源：用户拖进度条（由 art.on('seek') 接住），以及解码跟不上时
+  // 浏览器自己重取数据（位置几乎没动）。只有位置真的跳了才补场，否则会凭空补一屏。
   function scheduleDanmakuFlushOnSeek() {
     var now = Number(art && art.currentTime) || 0;
-    // 3 秒容差：正常播放时 timeupdate 每 ~250ms 一次、位置只前进零点几秒；
-    // 解码卡顿时的 seeking 位置基本不动。真拖进度条不可能只跳 3 秒以内。
     if (Math.abs(now - danmakuTickAt) <= 3) return;
     scheduleDanmakuFlush();
   }
 
-  // 跳转后立即清掉旧画面残留弹幕（插件原版会让旧弹幕滚完才消失）。
-  // 防抖 80ms：拖动进度条连续 seek 时只在落点清一次，避免反复全量回收。
-  // 落点确定后调插件的 seekTo()：把「这一刻本该还在屏上」的弹幕直接摆到轨迹半路，
-  // 剩下的时间接着飞完，跟 B站 一致。比在 visible 回调里改 transform 更彻底 ——
-  // 插件内部记账，暂停/继续、窗口缩放都能从当前位置接着走，不会退回右边缘。
+  // 跳转后清掉旧画面残留弹幕，并把「这一刻本该还在屏上」的弹幕摆到轨迹半路。
+  // 防抖 80ms：拖动进度条连续 seek 时只在落点处理一次；同一落点 1.5s 内不重复补。
   function scheduleDanmakuFlush() {
     clearTimeout(seekFlushTimer);
     seekFlushTimer = setTimeout(function () {
       var p = danmakuPlugin();
       if (!p || !art) return;
       var now = Number(art.currentTime) || 0;
-      // 同一落点 + 1.5 秒内只处理一次：连发两个 seek 会把同一批弹幕塞进队列两遍，屏上成对出现
       if (Math.abs(now - danmakuSeekAt) < 1 && Date.now() - danmakuSeekTs < 1500) return;
       danmakuSeekAt = now;
       danmakuSeekTs = Date.now();
-      if (typeof p.seekTo === 'function') p.seekTo(now);
-      else p.reset();  // 插件被换回原版时仍然清屏，只是没有补场
+      // mpv 版只给插件装一段 ±180s 窗口：落点离当前窗口太远时必须先重装窗口，
+      // 等异步 load 完成后再 seekTo；具体见 danmakuCatchUpOnSeek。
+      danmakuCatchUpOnSeek(p, now);
     }, 80);
   }
 
@@ -865,7 +840,7 @@
    *   localStorage（bplayer_resume，ver:1）+ { version, items: [{path,position,duration,updatedAt}] }
    *   上限 100 条、30 天过期、同路径只留最新、按 updatedAt 降序、片尾附近不记。
    * 纯函数全部显式注入 store / now：隐私模式下 localStorage 会抛，测试也要能喂内存桩和固定时间。
-   * 桌面版以前完全没有记忆播放位置（"resume" 只在 WebAudio 的 ctx.resume() 里出现过）。
+   * 桌面版以前完全没有记忆播放位置。
    * ------------------------------------------------------------------ */
   var RESUME_KEY = 'bplayer_resume';
   var RESUME_VER = 1;
@@ -1146,6 +1121,269 @@
     return art && art.plugins && art.plugins.artplayerPluginDanmuku;
   }
 
+  /* ------------------------------------------------------------------ *
+   * 原生弹幕层桥（DirectComposition/D2D，在 mpv 宿主子窗口上方、WebView2 下方）。
+   * 数据源仍是 danmakuQueue() 算出的当前 ±180s 窗口；原生层只负责画，
+   * 解析、屏蔽、去重、密度和样式设定全部沿用现有 JS 管线。
+   * ------------------------------------------------------------------ */
+  var nativeDanmaku = {
+    checked: false,
+    checking: false,
+    available: false,
+    active: false,
+    reason: '',
+    serial: Promise.resolve(),
+    styleKey: '',
+    lastSyncKey: '',
+    lastState: null
+  };
+
+  function nativeDanmakuInvoke(cmd, args) {
+    var T = window.__TAURI__;
+    if (!T || !T.core || typeof T.core.invoke !== 'function') {
+      return Promise.reject(new Error('Tauri 不可用'));
+    }
+    return T.core.invoke(cmd, args || {});
+  }
+
+  function nativeDanmakuEnqueue(cmd, args) {
+    nativeDanmaku.serial = nativeDanmaku.serial.then(function () {
+      if (!nativeDanmaku.active) return null;
+      return nativeDanmakuInvoke(cmd, args);
+    }).catch(function (err) {
+      nativeDanmakuDisable('原生弹幕层调用失败：' + String(err));
+    });
+    return nativeDanmaku.serial;
+  }
+
+  function nativeDanmakuDisable(reason) {
+    nativeDanmaku.available = false;
+    nativeDanmaku.reason = reason || nativeDanmaku.reason || '';
+    if (!nativeDanmaku.active) {
+      document.body.classList.remove('bplayer-native-danmaku');
+      return;
+    }
+    nativeDanmaku.active = false;
+    document.body.classList.remove('bplayer-native-danmaku');
+    try {
+      Promise.resolve(nativeDanmakuInvoke('mpv_native_sync', {
+        time: 0, playing: false, rate: 1, active: false
+      })).catch(function () {});
+    } catch (e) {}
+    var p = danmakuPlugin();
+    if (p && art) {
+      try { applyDanmaku(); } catch (e) {}
+    }
+  }
+
+  function nativeDanmakuColor(value) {
+    if (typeof value === 'number' && isFinite(value)) return value & 0xFFFFFF;
+    var s = String(value == null ? '' : value).replace(/^#/, '');
+    if (/^[0-9a-fA-F]{6}$/.test(s)) return parseInt(s, 16) & 0xFFFFFF;
+    if (/^[0-9a-fA-F]{3}$/.test(s)) {
+      s = s.charAt(0) + s.charAt(0) + s.charAt(1) + s.charAt(1) + s.charAt(2) + s.charAt(2);
+      return parseInt(s, 16) & 0xFFFFFF;
+    }
+    return 0xFFFFFF;
+  }
+
+  function nativeDanmakuStyleFromPlugin(p) {
+    var o = (p && p.option) || {};
+    var h = (art && art.template && art.template.$player && art.template.$player.clientHeight) || 0;
+    var fs = Number(o.fontSize);
+    if (typeof o.fontSize === 'string' && /%$/.test(o.fontSize) && h > 0) {
+      fs = h * (parseFloat(o.fontSize) || 10) / 100;
+    }
+    if (!(fs > 0)) fs = 25;
+    if (h > 0) fs = Math.min(h, Math.max(12, fs));
+    fs = Math.round(fs);
+    var opacity = Number(o.opacity);
+    if (!isFinite(opacity)) opacity = 1;
+    if (opacity > 1) opacity = opacity / 100;
+    opacity = Math.max(0, Math.min(1, opacity));
+    var rate = (art && Number(art.playbackRate)) || 1;
+    if (!(rate > 0)) rate = 1;
+    var speed = Number(o.speed);
+    if (!(speed > 0)) speed = 20;
+    if (o.synchronousPlayback) speed = speed / rate;
+    var marginTop = 0.01;
+    var marginBottom = 0.25;
+    var m = o.margin;
+    if (m && m.length >= 2) {
+      var top = m[0];
+      var bottom = m[1];
+      if (typeof top === 'string' && /%$/.test(top)) marginTop = (parseFloat(top) || 0) / 100;
+      else if (h > 0) marginTop = (Number(top) || 0) / h;
+      if (typeof bottom === 'string' && /%$/.test(bottom)) marginBottom = (parseFloat(bottom) || 0) / 100;
+      else if (h > 0) marginBottom = (Number(bottom) || 0) / h;
+    }
+    marginTop = Math.max(0, Math.min(0.9, marginTop));
+    marginBottom = Math.max(0, Math.min(0.9, marginBottom));
+    return {
+      fontSize: fs,
+      opacity: opacity,
+      speed: speed,
+      marginTop: marginTop,
+      marginBottom: marginBottom,
+      modes: (o.modes && o.modes.length !== undefined) ? o.modes.slice() : [0, 1, 2],
+      antiOverlap: o.antiOverlap !== false
+    };
+  }
+
+  function nativeDanmakuSendStyle(p) {
+    if (!nativeDanmaku.active || !p) return;
+    var style = nativeDanmakuStyleFromPlugin(p);
+    var key = JSON.stringify(style);
+    if (key === nativeDanmaku.styleKey) return;
+    nativeDanmaku.styleKey = key;
+    nativeDanmakuEnqueue('mpv_native_style', { style: style });
+  }
+
+  function nativeDanmakuSendWindow(t) {
+    if (!nativeDanmaku.active) return [];
+    var raw = danmakuWindowQueue(t);
+    var items = [];
+    for (var i = 0; i < raw.length; i++) {
+      var d = raw[i];
+      if (!d) continue;
+      var txt = String(d.text == null ? '' : d.text);
+      if (!txt) continue;
+      var start = Number(d.time);
+      if (!isFinite(start)) continue;
+      items.push({
+        text: txt,
+        start: start,
+        mode: (d.mode === 0 || d.mode === 1 || d.mode === 2) ? d.mode : 0,
+        color: nativeDanmakuColor(d.color)
+      });
+    }
+    debugQueue = raw;
+    nativeDanmakuEnqueue('mpv_native_queue', { items: items });
+    return raw;
+  }
+
+  function nativeDanmakuSyncNow(state) {
+    if (!nativeDanmaku.active || !art) return;
+    var p = danmakuPlugin();
+    if (!p) return;
+    var time = Number(state && state.time);
+    if (!isFinite(time)) time = 0;
+    var playing = !!(state && !state.paused && !state.eof);
+    var rate = Number(state && state.rate);
+    if (!(rate > 0)) rate = 1;
+    var visible = p.option.visible !== false;
+    var key = time.toFixed(3) + '|' + (playing ? 1 : 0) + '|' + rate + '|' + (visible ? 1 : 0);
+    if (key === nativeDanmaku.lastSyncKey) return;
+    nativeDanmaku.lastSyncKey = key;
+    nativeDanmakuEnqueue('mpv_native_sync', {
+      time: time, playing: playing, rate: rate, active: visible
+    });
+  }
+
+  // 给 native-player.js 的状态推送调用：每 250ms 的真实 mpv 时钟是原生层的校准源。
+  function nativeDanmakuOnMpvState(state) {
+    if (!nativeDanmaku.active) return;
+    nativeDanmaku.lastState = state;
+    nativeDanmakuSyncNow(state);
+  }
+
+  // Artplayer 的即時事件（播放/暂停/seek）用垫片当前值先推一次，不等下一拍 mpv 状态。
+  function nativeDanmakuKickSync() {
+    if (!nativeDanmaku.active || !art) return;
+    var st = {
+      time: Number(art.currentTime) || 0,
+      paused: !!art.paused,
+      eof: false,
+      rate: Number(art.playbackRate) || 1
+    };
+    nativeDanmaku.lastState = st;
+    nativeDanmakuSyncNow(st);
+  }
+
+  function nativeDanmakuOnConfig() {
+    if (!nativeDanmaku.active) return;
+    var p = danmakuPlugin();
+    if (!p) return;
+    nativeDanmakuSendStyle(p);
+    nativeDanmakuKickSync();
+  }
+
+  function nativeDanmakuSetActive(active) {
+    if (active) {
+      if (nativeDanmaku.active) return;
+      nativeDanmaku.active = true;
+      nativeDanmaku.available = true;
+      nativeDanmaku.reason = '';
+      document.body.classList.add('bplayer-native-danmaku');
+      var p = danmakuPlugin();
+      if (!p || !art) return;
+      nativeDanmaku.styleKey = '';
+      nativeDanmaku.lastSyncKey = '';
+      // 清空插件构造时自带的列表：原生接管后不再让 Web 层每帧扫描/改 DOM。
+      try {
+        p.config({ danmuku: [] });
+        p.load();
+      } catch (e) {}
+      debugQueue = [];
+      nativeDanmakuSendStyle(p);
+      nativeDanmakuSendWindow(Number(art.currentTime) || 0);
+      nativeDanmakuKickSync();
+    } else {
+      nativeDanmaku.available = false;
+      if (!nativeDanmaku.active) {
+        document.body.classList.remove('bplayer-native-danmaku');
+        return;
+      }
+      nativeDanmaku.active = false;
+      document.body.classList.remove('bplayer-native-danmaku');
+      try {
+        Promise.resolve(nativeDanmakuInvoke('mpv_native_sync', {
+          time: 0, playing: false, rate: 1, active: false
+        })).catch(function () {});
+      } catch (e) {}
+      if (danmakuPlugin() && art) {
+        try { applyDanmaku(); } catch (e) {}
+      }
+    }
+  }
+
+  function nativeDanmakuInit() {
+    if (!mpvLayer() || !art) return;
+    if (nativeDanmaku.checked || nativeDanmaku.checking) return;
+    nativeDanmaku.checking = true;
+    // 状态回来前先压住 DOM 弹幕；否则插件构造函数自带的列表会先起动画。
+    document.body.classList.add('bplayer-native-danmaku');
+    var done = function (available, reason) {
+      nativeDanmaku.checking = false;
+      nativeDanmaku.checked = true;
+      nativeDanmaku.available = !!available;
+      nativeDanmaku.reason = reason || '';
+      if (available) nativeDanmakuSetActive(true);
+      else nativeDanmakuSetActive(false);
+    };
+    try {
+      nativeDanmakuInvoke('mpv_native_status').then(function (st) {
+        done(st && st.available, st && st.reason);
+      }, function (err) {
+        done(false, String(err));
+      });
+    } catch (e) {
+      done(false, String(e));
+    }
+  }
+
+  window.__bplayerMpvState = nativeDanmakuOnMpvState;
+  window.__bplayerNativeDanmaku = function () {
+    return {
+      checked: nativeDanmaku.checked,
+      available: nativeDanmaku.available,
+      active: nativeDanmaku.active,
+      reason: nativeDanmaku.reason,
+      styleKey: nativeDanmaku.styleKey,
+      lastSyncKey: nativeDanmaku.lastSyncKey
+    };
+  };
+
   function createPlayer(url) {
     var option = defaultDanmakuOption();
     var saved = loadSavedConfig();
@@ -1153,9 +1391,26 @@
     option.danmuku = danmakuList;
     option.SPEED = { min: 0, max: SPEED_STEPS.length - 1, steps: SPEED_STEPS };
 
+    // mpv 通路（P1）：构造 Artplayer **之前**先 attach()，让垫片（假 <video>）就位；
+    // 下面 option.proxy 返回的就是它。没加载 native-player.js（浏览器直开 / 老版本）时
+    // mpv 为 null，整套退回原来的真 <video> 行为 —— 这是 P1 的「旁路优先」开关。
+    var mpv = mpvLayer();
+    if (mpv) {
+      mpv.attach();
+      installMpvFullscreen();
+    }
+
     art = new Artplayer({
       container: $('player'),
       url: '',
+      i18n: {
+        // Artplayer 的 mergeDeep 从空对象开始合并，覆盖项必须放在语言键下面；
+        // 写成顶层 'Web Fullscreen' 不会改到 zh-cn 语言表，tooltip 仍是“网页全屏”。
+        'zh-cn': {
+          'Web Fullscreen': '窗口全屏',
+          'Exit Web Fullscreen': '退出窗口全屏'
+        }
+      },
       volume: isMobile ? 1 : 0.5,
       fullscreen: true,
       fullscreenWeb: !isMobile,
@@ -1163,25 +1418,20 @@
       setting: true,
       playbackRate: true,
       flip: true,
-      pip: true,
+      // 假 video 没有真的画中画：requestPictureInPicture 一定失败（元素里没有帧），
+      // 留个按钮只会让用户点了以为是坏的
+      pip: !mpv,
+      // mpv 通路的核心：Artplayer 用垫片元素顶替模板里的 <video>，
+      // 时间轴/事件全由 native-timeline.js 伪造，弹幕插件和进度条零改动
+      proxy: mpv ? mpv.proxy() : null,
       miniProgressBar: true,
       theme: '#fb7299',
       lang: 'zh-cn',
       plugins: [artplayerPluginDanmuku(option)]
     });
 
-    // 必须在首次给 src 之前声明 CORS：视频走 http://asset.localhost，页面在
-    // http://tauri.localhost，两者跨域。没有 CORS 授权时 createMediaElementSource
-    // 抓到的是纯静音（Chromium 按规范屏蔽跨域媒体的音频），而这个 <video> 元素
-    // 终生只能挂一条 WebAudio 支路、无法解绑 —— 一旦为死编码音轨隔离过一次，
-    // 后面换任何文件都永久无声（gain 改回 1 也没用，链上输出是零）。
-    // 实测：同一元素加 crossOrigin 后捕获输出 RMS 0.025，不加为 0。
-    var vEl = art.video || (art.template && art.template.$video);
-    if (vEl) vEl.crossOrigin = 'anonymous';
     art.url = url;
 
-    // 外挂音轨：audio-track 插件，独立 Audio 元素跟随视频时钟（工厂函数直接接线，不走插件管理器）
-    audioTrack = artplayerPluginAudioTrack({ url: '' })(art);
 
     // 画面适配：先把存档里的模式应用到 video 上（静默，开片不该弹一条 toast），
     // 再挂控制栏入口。applyFitMode 只设 inline object-fit，换片不会重建 video 元素，所以一次就够。
@@ -1189,53 +1439,69 @@
     mountDensityControl();   // 弹幕密度入口挂在控制栏右列（齿轮左边）
     mountFitControl();       // 画面适配入口，挂在密度按钮左边
     mountStopControl();      // 停止播放，挂在左列最前面（播放按钮左边）
-    mountNextControl();      // 手动「下一集」挂在播放键右边（列表只有一集时置灰）
-    mountLoopSetting();      // 循环方式：挂进齿轮菜单（Artplayer 自带 setting 面板）
-    art.on('control', function (show) { if (show) refreshNextControl(); });
+    mountNextControl();      // 手动下一集，挂在播放/暂停右边
+    mountLoopSetting();      // 循环方式（列表 / 单集 / 随机），挂在齿轮菜单
 
-    // 字幕样式：开播就套上存档那套，并在这些时机重排。
-    // loadedmetadata 才知道真实画面尺寸；object-fit 变化不改变元素尺寸（ResizeObserver
-    // 收不到），所以要接 applyFitMode 广播的 bplayer:fit；每屏字幕行数不同，cue 更新后也排一次。
+    // 字幕样式：开播先套上存档那套（下发成 mpv 的 sub-* 属性；mpv 属性跨文件保留，
+    // 换片时 desktopLoadVideo 会再强制重推一次延时/位置）
     applySubtitleStyle();
-    window.addEventListener('resize', layoutSubtitle);
-    document.addEventListener('bplayer:fit', layoutSubtitle);
-    art.on('video:loadedmetadata', layoutSubtitle);
-    art.on('resize', layoutSubtitle);
-    art.on('subtitleAfterUpdate', layoutSubtitle);
 
+    // mpv 的宿主子窗口是独立 Win32 窗口，不会跟着 DOM 走：窗口尺寸、原生全屏、
+    // 元数据（此刻才知道真实画面宽高）、Artplayer 自己的 resize 都要重算一次矩形。
+    // 窗口全屏（fullscreenWeb）只铺满播放器自己的程序窗口，绝不能调 Tauri 原生全屏。
+    // mpv 分支的 #player 被 .stage 的 overflow 裁切，单靠 Artplayer 的 .art-fullscreen-web
+    // 无法像 1.3.6 WebView2 版那样盖住应用顶栏；这里加 body 类把 stage 提到视口并藏掉
+    // 应用自带的 toolbar/infobar，Artplayer 自带的 .art-controls 控制栏保持原样可见。
+    // fit 切换走 applyFitMode 里的直接调用。
+    window.addEventListener('resize', function () {
+      // 拖拽缩放：先按容器撑满（无缝隙），停手 220ms 后再收紧到可见画面框。
+      mpvDragSizing = true;
+      if (mpvDragTimer) clearTimeout(mpvDragTimer);
+      mpvDragTimer = setTimeout(function () {
+        mpvDragSizing = false;
+        mpvDragTimer = null;
+        syncMpvRect();
+      }, 220);
+      syncMpvRect();
+    });
+    art.on('fullscreen', syncMpvRect);
+    art.on('fullscreenWeb', function (on) {
+      if (on) document.body.classList.add('bplayer-web-fs');
+      else document.body.classList.remove('bplayer-web-fs');
+      syncMpvRect();
+    });
+    art.on('video:loadedmetadata', syncMpvRect);
+    art.on('resize', syncMpvRect);
+
+    art.on('control', function (show) { if (show) refreshNextControl(); });
+    art.on('seek', scheduleDanmakuFlush);
+    art.on('play', nativeDanmakuKickSync);
+    art.on('pause', nativeDanmakuKickSync);
+    art.on('seek', nativeDanmakuKickSync);
     art.on('artplayerPluginDanmuku:config', function (opt) {
       saveConfig(opt);
-      // 速度档位变了 → 在屏时长变了 → 同屏去重的窗口要重算。
-      // 同步的 config 事件由 applyDanmaku 自己触发（applyingDanmaku 挡住），
-      // 只有插件设置面板里改速度才走到这里。
       reapplyDanmakuIfSpanChanged();
+      nativeDanmakuOnConfig();
     });
     art.on('artplayerPluginDanmuku:loaded', function (q) { debugQueue = q; });
-    // 进度条拖动 / 快进快退键 / 点遮罩跳转 / 末段自动续播 全都走 art.seek 这个 setter，
-    // 它内部才 emit('seek')。直接赋 art.currentTime 不走这条（那种情况由 seeking 兜底）。
-    art.on('seek', scheduleDanmakuFlush);
     art.on('video:ended', function () { if (window.__BplayerNext) window.__BplayerNext(); });
 
     var v = document.querySelector('#player video');
     if (v) {
       v.addEventListener('loadedmetadata', updateVideoInfo);
       v.addEventListener('durationchange', updateVideoInfo);
-      // 烧录黑边检测：首帧就绪 / 跳转后立刻采一次，播放中每秒最多一次
-      v.addEventListener('loadeddata', sampleContentBounds);
-      v.addEventListener('seeked', sampleContentBounds);
-      v.addEventListener('timeupdate', sampleContentBoundsThrottled);
       v.addEventListener('timeupdate', function () {
-        danmakuTickAt = Number(v.currentTime) || 0;   // 给 seeking 判「是不是真跳了」用
+        danmakuTickAt = Number(v.currentTime) || 0;
+        updateProgressInfo();
       });
-      v.addEventListener('timeupdate', updateProgressInfo);
+      v.addEventListener('ratechange', reapplyDanmakuIfSpanChanged);
       if (v.readyState >= 1) updateVideoInfo(); // 元数据可能已就绪，防止错过事件
       v.addEventListener('error', function () {
         toast('视频无法播放：浏览器可能不支持该文件的编码（如 MKV / HEVC）', 5000);
       });
       v.addEventListener('seeking', scheduleDanmakuFlushOnSeek);
-      // 倍速变了同屏时长跟着变（同步视频速度时），去重窗口要重算
-      v.addEventListener('ratechange', reapplyDanmakuIfSpanChanged);
     }
+    nativeDanmakuInit();
   }
 
   var currentVideoName = '';
@@ -1247,13 +1513,11 @@
 
   function setVideoFromUrl(url, name, size) {
     if (currentVideoName !== name) danmakuLoadToken++; // 作废仍在解析的旧弹幕任务
-    // 换片：跳播基准作废。不清的话新片第一次 seek 可能与上一片的落点比较，
-    // 被当成「同一位置重复」直接跳过，那一次既不重置也不补场。
+    currentVideoName = name;
+    // 换片后旧片的「最近经历过的位置」不能当本次 seeking 的判据，落点去重也必须归零。
     danmakuSeekAt = -1;
     danmakuSeekTs = 0;
     danmakuTickAt = 0;
-    resetContentBounds(); // 上一片检测到的烧录黑边不能带到新片
-    currentVideoName = name;
     // 停止播放时会把整个播放器藏起来（回到空态占位页）；再次开片要复原。
     // 用 display 而不是靠 z-index 盖：Artplayer 的 .art-bottom 是 z-index:60，
     // placeholder 只有 5，硬抬层级会跟播放列表(60)/面板(70)/设置(100) 抢。
@@ -1277,37 +1541,171 @@
     try { Promise.resolve(art.play()).catch(function () {}); } catch (e) {}
   }
 
-  /* 装进插件的队列：屏蔽词 → 同屏去重 → 密度抽样。
-   * 顺序不能换：被屏蔽/被去重的弹幕不占密度配额（否则一秒里十条重复把配额吃光，
-   * 这一秒只剩一种文本）。 */
+  /* 弹幕队列按「时间窗口」注入，而不是把整片弹幕一次性塞给插件。
+   *
+   * 为什么：插件的 update() 每帧遍历自己的 wait/ready/emit 三个状态数组，
+   * 全量注入等于每帧扫 6 万多条（真片 61566 条实测：每帧 JS 5–21ms、
+   * rAF 从 165 掉到 86，弹幕和 mpv 画面一起卡）。B 站官方接口本来就是分段加载：
+   * 6 分钟一包、每包上限 6000 条（x/v2/dm/web/seg.so 的 segment_index），
+   * 只把当前段发给前端 —— 全程有弹幕，队列又永远不大。
+   *
+   * 这里取 ±180 秒窗口、每 150 秒滚一次，插件内部常驻 2–3 千条。
+   * 滚动时 p.load() 会 reset，屏幕上正在飞的弹幕清一下 —— 窗口化的必然代价，
+   * 但用「2.5 分钟闪一帧」换「每帧卡 10ms」，划算。 */
+  var DANMAKU_HALF_WINDOW = 180;
+  var DANMAKU_RELOAD_STEP = 150;
+  var danmakuWindowAnchor = -99999;
+  var danmakuWindowTimer = null;
+  var danmakuWindowGen = 0;      // 窗口重装代际：晚到的旧 load 不能补旧落点
+  var danmakuAppliedSpan = -1;
+  var applyingDanmaku = false;
+
+  function danmakuKey(text) {
+    return String(text == null ? '' : text).replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  // 同一个屏幕上同文弹幕只留第一条：只和「上一条保留的同文弹幕」比时间差。
+  // 不同文之间互不影响；超过同屏时长（上一条已经飞走）后允许再次出现。
+  function dedupeOnScreen(list, seconds) {
+    if (!blockState.dedupe || !(seconds > 0)) return list;
+    var out = [];
+    var last = Object.create(null);   // 每种文本各自记「上一条保留的」时间
+    for (var i = 0; i < list.length; i++) {
+      var d = list[i];
+      var key = danmakuKey(d && d.text);
+      var t = Number(d && d.time) || 0;
+      var prev = last[key];
+      if (prev !== undefined && t - prev < seconds) continue;
+      out.push(d);
+      last[key] = t;
+    }
+    return out;
+  }
+
+  // 一条弹幕在屏上待多久（秒）：插件速度；开了「同步视频速度」再按播放倍速折算。
+  function danmakuOnScreenSeconds() {
+    var p = danmakuPlugin();
+    if (!p || !p.option) return 20;
+    var speed = Number(p.option.speed);
+    if (!(speed > 0)) return 20;
+    var rate = art && Number(art.playbackRate);
+    if (p.option.synchronousPlayback && rate > 0) speed = speed / rate;
+    return speed;
+  }
+
+  // 全片口径唯一入口：屏蔽 → 同屏去重 → 密度抽样。面板统计、队列注入都走这里。
   function danmakuQueue() {
     return densityFilter(dedupeOnScreen(filterDanmaku(danmakuList), danmakuOnScreenSeconds()));
   }
 
-  // 上次装载用的在屏秒数：速度/倍速变了就得重装（去重窗口跟着变）。
-  var danmakuAppliedSpan = -1;
-  var applyingDanmaku = false;   // 防止 p.config() 同步发的 config 事件回头又触发一次装载
+  // 插件只装 ±180s 窗口：从全片队列里切出来，跨窗口边界的同文去重仍以全片为准。
+  function danmakuWindowQueue(t) {
+    var lo = t - DANMAKU_HALF_WINDOW;
+    var hi = t + DANMAKU_HALF_WINDOW;
+    var out = [];
+    var queue = danmakuQueue();
+    for (var i = 0; i < queue.length; i++) {
+      var d = queue[i];
+      if (d && d.time >= lo && d.time <= hi) out.push(d);
+    }
+    return out;
+  }
+
+  function stopDanmakuWindowScroll() {
+    if (danmakuWindowTimer) {
+      clearInterval(danmakuWindowTimer);
+      danmakuWindowTimer = null;
+    }
+    danmakuWindowAnchor = -99999;
+    danmakuWindowGen++;
+  }
+
+  /* 重装当前弹幕窗口；onLoaded 在 p.load() 真正完成且仍是同一次重装时调用。
+   * 插件 load() 是异步逐条 emit，跳到窗口外时必须等它填完队列才能 seekTo 补场。 */
+  function danmakuLoadWindow(t, onLoaded) {
+    var p = danmakuPlugin();
+    if (!p || !art) return;
+    var gen = ++danmakuWindowGen;
+    danmakuWindowAnchor = t;
+    danmakuAppliedSpan = danmakuOnScreenSeconds();
+    if (nativeDanmaku.active) {
+      nativeDanmakuSendStyle(p);
+      nativeDanmakuSendWindow(t);
+      if (typeof onLoaded === 'function') {
+        Promise.resolve().then(function () {
+          if (gen === danmakuWindowGen && danmakuPlugin() === p && art) onLoaded();
+        }).catch(function () {});
+      }
+      return;
+    }
+    applyingDanmaku = true;
+    var loading;
+    try {
+      p.config({ danmuku: danmakuWindowQueue(t) });
+      loading = p.load();
+    } catch (e) {
+      applyingDanmaku = false;
+      return;
+    }
+    applyingDanmaku = false;
+    Promise.resolve(loading).then(function () {
+      if (gen !== danmakuWindowGen || danmakuPlugin() !== p || !art) return;
+      if (typeof onLoaded === 'function') onLoaded();
+    }).catch(function () {});
+  }
+
+  function startDanmakuWindowScroll() {
+    if (danmakuWindowTimer) clearInterval(danmakuWindowTimer);
+    danmakuWindowTimer = setInterval(function () {
+      var p = danmakuPlugin();
+      if (!p || !art || !danmakuList.length) return;
+      var t = art.currentTime || 0;
+      if (Math.abs(t - danmakuWindowAnchor) < DANMAKU_RELOAD_STEP) return;
+      danmakuLoadWindow(t, null);
+    }, 5000);
+  }
 
   function applyDanmaku() {
     var p = danmakuPlugin();
-    if (!p) return;
-    danmakuAppliedSpan = danmakuOnScreenSeconds();
-    applyingDanmaku = true;
-    try {
+    if (p) {
       // 插件装载队列只读 option.danmuku（插件原始拼写，没有 danmaku 别名）。
-      // 传错拼键 config({danmaku:...}) 不会生效，弹幕会一条都不显示。
-      p.config({ danmuku: danmakuQueue() });
-      p.load();
-    } finally {
-      applyingDanmaku = false;
+      var t = (art && art.currentTime) || 0;
+      danmakuLoadWindow(t, null);
+      startDanmakuWindowScroll();
     }
   }
 
-  // 速度档位 / 播放倍速变了才重装；没变就不动（重装会让屏幕上正在飞的弹幕闪一下）
+  // 播放速度 / 「同步视频速度」开关 / 倍速变化后，同屏去重窗口跟着变：只在真的变了时重装。
   function reapplyDanmakuIfSpanChanged() {
-    if (applyingDanmaku) return;
-    if (danmakuAppliedSpan === danmakuOnScreenSeconds()) return;
+    if (applyingDanmaku) return;   // p.config() 同步发出的 config 事件，防自触发成死循环
+    nativeDanmakuKickSync();
+    if (nativeDanmaku.active) {
+      var np = danmakuPlugin();
+      if (np) nativeDanmakuSendStyle(np);
+    }
+    var span = danmakuOnScreenSeconds();
+    if (Math.abs(span - danmakuAppliedSpan) < 0.0001) return;
     applyDanmaku();
+  }
+
+  /* 跳播补场（mpv 窗口版）：
+   * 落点在当前 ±180s 窗口内 → 直接让插件把该时刻本应在屏上的弹幕摆到半路；
+   * 落点在窗口外 → 先按新落点重装窗口，等异步 p.load() 完成后再 seekTo。
+   * 请求序号校验保证用户连续拖动时，晚到的旧加载不会拿旧落点覆盖新画面。 */
+  function danmakuCatchUpOnSeek(p, now) {
+    if (!p || !art) return;
+    function land() {
+      var at = Number(art && art.currentTime) || 0;
+      if (Math.abs(at - now) >= 1) return;   // 加载期间又跳走了，不在旧落点补
+      if (nativeDanmaku.active) return;      // 原生层靠 sync 的媒体时钟重新落点
+      if (typeof p.seekTo === 'function') p.seekTo(at);
+      else if (typeof p.reset === 'function') p.reset();
+    }
+    if (Math.abs(now - danmakuWindowAnchor) >= DANMAKU_HALF_WINDOW) {
+      danmakuLoadWindow(now, land);
+    } else {
+      land();
+    }
   }
 
   function applyDanmakuText(name, text, t0, auto) {
@@ -1321,8 +1719,8 @@
     $('infobar').hidden = false;
     $('infoCount').textContent = list.length.toLocaleString() + ' 条';
     $('infoParse').textContent = ms + ' ms';
-    // 自动配对不弹提示：每切一集都弹一条「已自动加载同名弹幕」只是遮挡画面，条数在
-    // 右上角芯片和底部信息栏里一直可见；只有用户手动拖入 / 选择弹幕才给一条反馈。
+    // 自动配对不弹提示：每切一集都弹一条只是遮挡画面，条数在右上角芯片和底部信息栏一直可见。
+    // 只有用户手动拖入 / 选择弹幕才给一条反馈。
     if (!auto) toast('已装载 ' + list.length.toLocaleString() + ' 条弹幕');
   }
 
@@ -1344,6 +1742,7 @@
   function clearDanmaku() {
     danmakuLoadToken++;
     danmakuList = [];
+    stopDanmakuWindowScroll();
     applyDanmaku();
     chipDanmaku.textContent = '💬 未加载弹幕';
     $('infoCount').textContent = '—';
@@ -1377,9 +1776,7 @@
    * danmakuList 始终保存未过滤的全量弹幕，换词库后无需重新解析文件。
    * ------------------------------------------------------------------ */
   var BLOCK_KEY = 'bplayer_block_config';
-  // 2：新增 dedupe（隐藏重复弹幕）。老存档没有这个字段，按新默认「开」走，
-  // 不能因为存档里没有就回落成关 —— 换默认值必须升版本号，否则老用户看不到变化。
-  // enabled / words 不是被改默认值的字段，照旧从旧存档沿用（不丢用户的词库）。
+  // v2：增加「同屏重复弹幕只留第一条」；旧存档没有版本号时取新默认 true。
   var BLOCK_VER = 2;
   var blockState = { enabled: false, words: '', dedupe: true };
   var blockWordsCache = null;   // 去重后的小写词数组，词库变动后置空重建
@@ -1397,8 +1794,11 @@
   }
 
   function saveBlockConfig() {
-    var c = { enabled: blockState.enabled, words: blockState.words, dedupe: blockState.dedupe, ver: BLOCK_VER };
-    try { localStorage.setItem(BLOCK_KEY, JSON.stringify(c)); } catch (e) { /* 忽略持久化失败 */ }
+    try {
+      localStorage.setItem(BLOCK_KEY, JSON.stringify({
+        enabled: blockState.enabled, words: blockState.words, dedupe: blockState.dedupe, ver: BLOCK_VER
+      }));
+    } catch (e) { /* 忽略持久化失败 */ }
   }
 
   function blockWords() {
@@ -1423,52 +1823,6 @@
       }
       return true;
     });
-  }
-
-  /* ------------------------------------------------------------------ *
-   * 隐藏重复弹幕：同一画面上已经有一条同文的了，后面那条就不放出来。
-   *
-   * 「同画面」= 与上一条**放出来**的同文弹幕时间差 < 一条弹幕的在屏时长（秒）。
-   * 超过这个时长的重复属于不同时段，照常显示 —— 只压当前画面，不做全片去重。
-   * 判定基准是上一条**保留**的那条（不是上一条被丢掉的），否则连着三条重复会
-   * 一条压一条地往后传，屏上还是叠着两条。
-   *
-   * 归一化只压空白和大小写，不碰标点：「666」与「666！」算两条。
-   * 输入必须按时间升序 —— 两个解析入口都 sort 过，filterDanmaku 保持原序。
-   * 不用插件的 beforeVisible 钩子：那里返回 false 的弹幕会留在 ready 池里
-   * 每帧重试，等前一条飞走后又晚点冒出来，表现为「重复弹幕延迟出现」。 */
-  function danmakuKey(text) {
-    return String(text == null ? '' : text).replace(/\s+/g, ' ').trim().toLowerCase();
-  }
-
-  function dedupeOnScreen(list, seconds) {
-    if (!blockState.dedupe || !list.length) return list;
-    var span = Number(seconds);
-    if (!(span > 0)) return list;   // 拿不到速度就原样放行，绝不静默清空
-    var last = Object.create(null);  // 文本 → 上一条保留弹幕的时间
-    var out = [];
-    for (var i = 0; i < list.length; i++) {
-      var d = list[i];
-      var key = danmakuKey(d && d.text);
-      var t = Number(d && d.time) || 0;
-      var prev = last[key];
-      if (prev !== undefined && t - prev < span) continue;  // 上一条还在屏上
-      last[key] = t;
-      out.push(d);
-    }
-    return out;
-  }
-
-  // 一条弹幕从进屏到出屏的秒数，与插件 get speed() 同口径：
-  // 开了「同步视频速度」时按播放倍速折算（倍速 2 → 在屏时间减半）。
-  // 插件还没建起来时用默认档（极慢 20 秒），不能退成 0 —— 0 会被 dedupe 当成「不限」。
-  function danmakuOnScreenSeconds() {
-    var p = danmakuPlugin();
-    var opt = (p && p.option) || null;
-    var speed = (opt && typeof opt.speed === 'number') ? opt.speed : 20;
-    var rate = art && Number(art.playbackRate);
-    if (opt && opt.synchronousPlayback && rate > 0) speed = speed / rate;
-    return speed;
   }
 
   function updateBlockMeta() {
@@ -1511,6 +1865,10 @@
       blockState.enabled = this.checked;
       applyBlockSettings();
     });
+    $('dedupeEnabled').addEventListener('change', function () {
+      blockState.dedupe = this.checked;
+      applyBlockSettings();
+    });
     $('blockWords').addEventListener('input', function () {
       clearTimeout(blockInputTimer);
       var v = this.value;
@@ -1518,10 +1876,6 @@
         blockState.words = v;
         applyBlockSettings();
       }, 400);
-    });
-    $('dedupeEnabled').addEventListener('change', function () {
-      blockState.dedupe = this.checked;
-      applyBlockSettings();
     });
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') panel.hidden = true;
@@ -1612,7 +1966,6 @@
     var total = danmakuList.length;
     var limit = densityState.limit;
     if (!total) return;
-    // 与实际装进插件的队列同一口径（屏蔽 → 去重 → 抽样），面板上的数字才不骗人
     var kept = danmakuQueue().length;
     $('densityStat').textContent =
       '全片 ' + total.toLocaleString() + ' 条 → 保留 ' + kept.toLocaleString() + ' 条' +
@@ -1638,8 +1991,9 @@
    * 用 DOM 插入而不是 controls.add()：不吃 API 的参数校验，版本升级也不会静默失效。 */
   // ---- 画面适配：适应 / 裁剪 / 拉伸 ----
   // 可视画面框：占满容器的 .art-video 里真正有像素的那块矩形（坐标相对播放器容器）。
-  // 位图字幕和文本字幕都必须按它定位 —— 有黑边还按容器算，字幕/位图会整块偏出去。
-  // 抽成纯函数是为了能离线单测：几何算错的表现是"字幕偏了 190px"，
+  // 位图（PGS/VobSub）和文本字幕的位置都由 mpv 自己按窗口算；
+  // 这个矩形只用来告诉 mpv「可见画面」在哪（宿主子窗口），以及 cover/fill 的拉伸比例。
+  // 抽成纯函数是为了能离线单测：几何算错的表现是"画面偏了 190px"，
   // 而 DOM 断言看不出"偏了"，只能靠数值验证。
   function videoPictureBox(hostW, hostH, videoW, videoH, fit) {
     var cw = Number(hostW) || 0;
@@ -1655,72 +2009,239 @@
     return { x: (cw - dw) / 2, y: (ch - dh) / 2, w: dw, h: dh };
   }
 
-  // ---- 字幕样式 / 位置 / 延时：纯函数部分（不碰 DOM，可离线单测） ----
-
-  // 延时在 SRT 文本层位移时间戳。桌面端把字幕包成 blob 交给 Artplayer，
-  // 它内部要 fetch(blob)→srtToVtt 之后才生成 cue，前端拿不到 cue 对象，
-  // 所以只能改文本：只动 `HH:MM:SS,mmm --> HH:MM:SS,mmm` 这一行的两个时间，
-  // 序号/正文/空行逐字保留（正文里偶尔出现的箭头不会被误改）。
-  // 负偏移把时间夹到 0 —— VTT 解析器不接受负时间戳，一条负时间会把整条 cue 丢掉。
-  function shiftSrtTimes(text, deltaMs) {
-    var src = text == null ? '' : String(text);
-    var d = Math.round(Number(deltaMs) || 0);
-    if (!d) return src; // 没开延时：原样返回，避免无意义地重建整份文本
-    var pad = function (n, w) {
-      var s = String(Math.floor(n));
-      while (s.length < w) s = '0' + s;
-      return s;
-    };
-    var parse = function (t) {
-      var p = t.split(/[:.,]/); // hh:mm:ss,mmm -> [hh, mm, ss, mmm]
-      return ((Number(p[0]) * 60 + Number(p[1])) * 60 + Number(p[2])) * 1000 + Number(p[3]);
-    };
-    var fmt = function (ms) {
-      var t = Math.max(0, Math.round(ms));
-      var mmm = t % 1000;
-      var total = (t - mmm) / 1000;
-      var ss = total % 60;
-      var mm = Math.floor(total / 60) % 60;
-      var hh = Math.floor(total / 3600);
-      return pad(hh, 2) + ':' + pad(mm, 2) + ':' + pad(ss, 2) + ',' + pad(mmm, 3);
-    };
-    return src.replace(/(\d{1,2}:\d{2}:\d{2},\d{3})(\s*-->\s*)(\d{1,2}:\d{2}:\d{2},\d{3})/g,
-      function (all, a, sep, b) {
-        return fmt(parse(a) + d) + sep + fmt(parse(b) + d);
-      });
+  /* ---- mpv 画面矩形同步（P1 唯一的新几何逻辑）----
+   * mpv 的渲染面是 WebView **底下**的一个 Win32 宿主子窗口：它在主窗口客户区里的位置
+   * 和尺寸完全由前端告诉 Rust（mpv_set_video_rect，物理像素、客户区坐标）。三个容易错的地方：
+   *   1) 传的必须是**可见画面**矩形（videoPictureBox 的结果），不是播放器容器矩形 ——
+   *      默认 contain 有黑边，宿主窗口铺满容器会把黑边一起占了，弹幕/字幕的坐标基准就对不上；
+   *   2) 容器左上角在客户区里不一定在 (0,0)（wrap 有 padding、上面还有工具栏），
+   *      要加 getBoundingClientRect 的偏移，再乘 devicePixelRatio；
+   *   3) cover 模式下画面框比容器大（出血），超出去的部分是被裁掉的，要与容器求交。
+   * 页面底图 #pageBg 同一时刻按这个矩形挖洞，否则渐变会把 mpv 整块盖住。
+   */
+  function mpvLayer() {
+    return window.DesktopNativePlayer || null;
   }
 
-  // 字幕排布的纯函数。几何算错的表现是"字幕偏了上百像素"，只有数值断言能验证，
-  // 所以坐标系统一写清楚：原点在**播放器容器**左上角（.art-subtitle 是 absolute，
-  // 包含块就是 .art-video-player），bottom 是 CSS bottom（元素底边距容器底边的距离）。
-  // box 传 videoPictureBox() 的结果（真正有像素的画面框），烧录黑边的片子再经
-  // contentPictureBox() 收窄到真实画面；不能用容器尺寸 —— 上下有黑边时按容器算，
-  // 字幕会整体坐到黑边上。
-  var SUB_BOTTOM_RATIO = 0.05; // 字幕底边离画面底边 = 可见画面高的 5%（2026-12-13 从固定 12px 改成比例）
-  function subtitleLayout(hostW, hostH, box) {
-    var W = Number(hostW) || 0;
-    var H = Number(hostH) || 0;
-    if (!W || !H || !box) return null; // 容器还没尺寸（隐藏/未布局）：这轮不排，等下一次事件
-    var bx = Number(box.x) || 0;
-    var by = Number(box.y) || 0;
-    var bw = Number(box.w) || 0;
-    var bh = Number(box.h) || 0;
-    // 只取画面框落在容器里的可见部分：cover 模式下画面框比容器大（上下或左右出血）
-    var left = Math.max(0, Math.min(bx, W));
-    var right = Math.min(W, Math.max(bx + bw, left));
-    var top = Math.max(0, Math.min(by, H));
-    var bottomEdge = Math.min(H, Math.max(by + bh, top));
-    // 内缩按可见画面高度取比例：固定像素在小窗口里显得离底边远、4K 里又贴得几乎看不见
-    var inset = Math.round((bottomEdge - top) * SUB_BOTTOM_RATIO);
-    var bottom = H - bottomEdge + inset;
-    if (bottom < 0) bottom = 0;
-    return {
-      left: left,
-      width: Math.max(0, right - left),
-      bottom: bottom,
-      // 字幕不该长到盖住画面顶部：可用高度就是画面高减上下各一圈内缩。
-      maxHeight: Math.max(0, bottomEdge - top - inset * 2),
+  /* mpv 通路的全屏桥。
+   *
+   * Artplayer（含 screenfull）走标准 Fullscreen API：调 requestFullscreen() 后
+   * 用 getter 读 document.fullscreenElement 判断状态。WebView2 一旦真的进入
+   * HTML 全屏，整块 webview 会变成不透明黑层，压住下方独立的 mpv 宿主子窗口
+   * —— 声音和弹幕都在，画面全黑。普通窗口下透明是正常的，所以只能在这条 API
+   * 入口上改道：
+   *   requestFullscreen → Tauri 原生窗口全屏（画面仍由宿主子窗口透明透出）
+   *   exitFullscreen    → 退出原生窗口全屏
+   * 同时维护一个假的 fullscreenElement，让 Artplayer 的 fullscreen 状态、
+   * 图标和 `.art-fullscreen` 类照常工作；全屏态的铺满由 CSS
+   * `body.bplayer-native-fs` 负责，不迁移 DOM，避免选择器与事件引用断裂。
+   *
+   * 原生窗口全屏没有浏览器的 Esc 自动退出，需要自己补一个捕获阶段的 Esc。
+   * 只有 mpv 模式调用本函数；没加载 native-player.js 的浏览器直开仍走原生 API。 */
+  var mpvFullscreenInstalled = false;
+  var mpvFullscreenEl = null;
+  function installMpvFullscreen() {
+    if (mpvFullscreenInstalled) return;
+    mpvFullscreenInstalled = true;
+    function setNativeFullscreen(on) {
+      return window.__TAURI__.core.invoke('window_set_fullscreen', { fullscreen: !!on });
+    }
+    function applyMpvFullscreen(el) {
+      mpvFullscreenEl = el || null;
+      if (mpvFullscreenEl) document.body.classList.add('bplayer-native-fs');
+      else document.body.classList.remove('bplayer-native-fs');
+      document.dispatchEvent(new Event('fullscreenchange'));
+      syncMpvRect();
+    }
+    Element.prototype.requestFullscreen = function () {
+      var el = this;
+      if (mpvFullscreenEl === el) return Promise.resolve();
+      return setNativeFullscreen(true).then(function () { applyMpvFullscreen(el); });
     };
+    Document.prototype.exitFullscreen = function () {
+      if (!mpvFullscreenEl) return Promise.resolve();
+      return setNativeFullscreen(false).then(function () { applyMpvFullscreen(null); });
+    };
+    Object.defineProperty(Document.prototype, 'fullscreenElement', {
+      configurable: true,
+      get: function () { return mpvFullscreenEl; }
+    });
+    Object.defineProperty(Document.prototype, 'fullscreenEnabled', {
+      configurable: true,
+      get: function () { return true; }
+    });
+    document.addEventListener('keydown', function (e) {
+      if (mpvFullscreenEl && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        document.exitFullscreen();
+      }
+    }, true);
+  }
+
+  // clip-path 的 path(evenodd, ...) 支持与否：只在第一次判断，结果缓存。
+  var mpvHoleOk = null;
+  function mpvHoleSupported() {
+    if (mpvHoleOk !== null) return mpvHoleOk;
+    try {
+      mpvHoleOk = !!(window.CSS && CSS.supports &&
+        CSS.supports('clip-path', 'path(evenodd,"M0 0H10V10H0Z")'));
+    } catch (e) { mpvHoleOk = false; }
+    return mpvHoleOk;
+  }
+
+  // 在整屏渐变上挖一个矩形洞（坐标是 CSS 像素、相对视口）。box 为空 = 恢复整屏。
+  function setPageHole(box) {
+    var bg = $('pageBg');
+    if (!bg) return;
+    if (!box) {
+      bg.style.clipPath = '';
+      document.body.classList.remove('mpv-live');
+      return;
+    }
+    if (!mpvHoleSupported()) {
+      // 兜底：整层隐藏。四周会露出桌面，但视频一定能透出来（正常运行不会走到这里）。
+      document.body.classList.add('mpv-live');
+      return;
+    }
+    document.body.classList.remove('mpv-live');
+    var W = Math.ceil(window.innerWidth || 0);
+    var H = Math.ceil(window.innerHeight || 0);
+    var x = Math.round(box.x);
+    var y = Math.round(box.y);
+    var w = Math.round(box.w);
+    var h = Math.round(box.h);
+    // 外轮廓顺时针、内洞逆时针，配合 evenodd 才是「挖洞」而不是「只留洞」
+    bg.style.clipPath = 'path(evenodd, "M0 0H' + W + 'V' + H + 'H0Z M' +
+      x + ' ' + y + 'V' + (y + h) + 'H' + (x + w) + 'V' + y + 'Z")';
+  }
+
+  var mpvRectKey = ''; // 上一次真的发出去的矩形（物理像素），重复的 resize 不必再 invoke
+  var mpvRectCss = null; // 最新一次算出来的宿主窗口 CSS 矩形（字幕位置/拉伸比例都要按它算）
+/* 窗口正在被拖拽缩放：宿主子窗口（mpv 的画面）总比容器慢一拍，快拖时左右会露出
+ * 没被填充的透明缝。缩放期间先按「容器矩形」铺满撑住（mpv 自己黑边），
+ * 停止缩放 220ms 后再收紧到可见画面框。 */
+var mpvDragSizing = false;
+var mpvDragTimer = null;
+  function syncMpvRect() {
+    var mpv = mpvLayer();
+    if (!mpv || !art) { setPageHole(null); return null; }
+    var host = (art.template && art.template.$player) || null;
+    var v = art.video;
+    if (!host || !v) return null;
+    var rect = host.getBoundingClientRect ? host.getBoundingClientRect() : null;
+    // 回首页时 #player 是 display:none，矩形全 0：既别摆窗口，也别在底图上留洞
+    if (!rect || !rect.width || !rect.height) { setPageHole(null); return null; }
+    var vw = Number(v.videoWidth) || 0;
+    var vh = Number(v.videoHeight) || 0;
+    // 真实画面尺寸还没到（刚换源的那一刻）：别拿容器顶上，否则加载期会白盖一层黑，
+    // 等 video:loadedmetadata / Artplayer 的 resize 再来摆。
+    if (!vw || !vh) return null;
+    var cw = host.clientWidth || rect.width;
+    var ch = host.clientHeight || rect.height;
+    var box = videoPictureBox(cw, ch, vw, vh, appSettings.fit);
+    if (!box || !box.w || !box.h) return null;
+    // 与容器求交：cover 时画面框大于容器，只有落在容器里的那部分是真能看见的
+    var left = Math.max(0, Math.min(box.x, cw));
+    var top = Math.max(0, Math.min(box.y, ch));
+    var right = Math.min(cw, Math.max(box.x + box.w, left));
+    var bottom = Math.min(ch, Math.max(box.y + box.h, top));
+    var css = { x: rect.left + left, y: rect.top + top, w: right - left, h: bottom - top };
+    // 拖拽缩放中：宿主窗口必须盖满容器，否则容器已经变大、宿主还停在旧尺寸，四周露出透明缝。
+    // 这时不挖底图洞（整块容器都被 mpv 占着），mpv 自己在容器里 contain 留黑边。
+    if (mpvDragSizing) css = { x: rect.left, y: rect.top, w: cw, h: ch };
+    if (!css.w || !css.h) return null;
+    setPageHole(css); // 底图挖洞用 CSS 像素
+    // 宿主窗口（= 可见画面）变了：mpv 的画面适配与文本字幕位置都要按新矩形重算。
+    // bridge 那侧有按值去重，重复调用不会真的 invoke。
+    mpvRectCss = css;
+    applyMpvFit();
+    pushMpvSubtitleStyle(false);
+    var dpr = window.devicePixelRatio || 1;
+    var px = Math.round(css.x * dpr);
+    var py = Math.round(css.y * dpr);
+    var pw = Math.round(css.w * dpr);
+    var ph = Math.round(css.h * dpr);
+    var key = px + ',' + py + ',' + pw + ',' + ph;
+    if (key === mpvRectKey) return css; // 拖窗口时 resize 每帧都来，重复矩形不占 invoke 通道
+    mpvRectKey = key;
+    mpv.setVideoRect(px, py, pw, ph);
+    return css;
+  }
+
+  /* 进入播放页：把 mpv 的宿主子窗口显示出来，并立刻对齐矩形。
+   * 退出播放页由 stopPlayback 调 setVideoVisible(false) —— 不藏的话最后一帧
+   * 会一直挂在首页下面（首页占位页是不透明的大标题，但四周会露出黑画面）。 */
+  function mpvEnterPlayback() {
+    var mpv = mpvLayer();
+    if (!mpv) return;
+    mpvRectKey = ''; // 换片/重新进入强制重发一次矩形（缓存里可能还是上一部的位置）
+    mpv.setVideoVisible(true);
+    syncMpvRect();
+    // 真实画面尺寸还没到（syncMpvRect 直接 return）时也要先把 fit 推下去：
+    // contain 是默认值，换片不推的话会继承上一部 manual 设置过的 panscan/aspect。
+    applyMpvFit();
+    pushMpvSubtitleStyle(false);
+  }
+  // 回到首页 / 停止播放：清掉底图上的洞，把画面收起来
+  function mpvLeavePlayback() {
+    var mpv = mpvLayer();
+    setPageHole(null);
+    mpvRectKey = '';
+    mpvRectCss = null;
+    if (mpv) mpv.setVideoVisible(false);
+  }
+
+  /* mpv 通路的画面适配（P2）。
+   *
+   * 宿主子窗口是独立 Win32 窗口，CSS 的 object-fit 影响不到它，三种模式必须翻译成
+   * mpv 自己的属性：
+   *   contain（默认）→ panscan=0 + aspect 自动：完整显示、留黑边
+   *   cover（裁满）  → panscan=1：放大到铺满宿主窗口并裁掉溢出
+   *   fill（拉伸）   → aspect = 宿主窗口宽高比：强行拉成窗口比例（会变形）
+   * 只能按「宿主窗口」的比例算，不能按视频原始比例 —— 宿主窗口就是前端算出来的可见画面框。
+   * 按值去重：拖窗口/resize 每帧都会走到这里，没变就不占 invoke 通道。
+   */
+  var mpvFitKey = '';
+  /* 本片字幕是否已被用户手动接管：关过字幕，或亲手选过/拖入过字幕。
+   * 自动挂载不许再顶回来；两个令牌都必须在换片时复位，且声明在外层作用域
+   * —— mpvOpenVideoAsync 在 2 空格层，块内声明它会 ReferenceError。 */
+  var subtitleAutoSuppressed = false;
+  var subtitleManual = false;
+  function applyMpvFit() {
+    var mpv = window.DesktopMpv || null;
+    if (!mpv || !mpvLayer()) return;
+    var fit = isFitMode(appSettings.fit) ? appSettings.fit : 'contain';
+    var ratio = 0;
+    if (fit === 'fill' && mpvRectCss && mpvRectCss.w > 0 && mpvRectCss.h > 0) {
+      ratio = Math.round((mpvRectCss.w / mpvRectCss.h) * 10000) / 10000;
+    }
+    var key = fit + '|' + ratio;
+    if (key === mpvFitKey) return;
+    mpvFitKey = key;
+    if (typeof mpv.setPanscan === 'function') mpv.setPanscan(fit === 'cover' ? 1 : 0);
+    if (typeof mpv.setAspectOverride === 'function') mpv.setAspectOverride(fit === 'fill' ? ratio : 0);
+  }
+
+  /* mpv 通路换片：把片源交给 mpv。
+   *
+   * 以前这里有一段「eof 还亮着就先 close()、等 600ms 让干净状态落地再 open」的兜底，
+   * 根因在 native-player.js：没有开片代际/静默期，上一部 keep-open 的 eof 帧晚到一拍
+   * 就被当成「新片播完」，补发 mpv_pause 把新片钉在 0 秒。P2 在接线层正规修掉之后
+   * （open() 铸代际 + 1.5s 静默 + 见过 eof=false 才认片尾），这一层兜底删掉，
+   * 逻辑回到一层：换片就是 open + 复位黏性 sid。
+   */
+  function mpvOpenVideoAsync(path) {
+    var layer = mpvLayer();
+    if (!layer) return Promise.resolve(false);
+    var bridge = window.DesktopMpv || null;
+    var p = layer.open(path, 0);
+    // 换片复位黏性 sid：上一部手动选的轨号（甚至 sid=no）会一路带到下一部，
+    // 不调的表现是「这集明明有字幕却不显示」。必须在 open 之后发（loadfile 之后再写才对新建的轨表生效）。
+    subtitleAutoSuppressed = false;  // 新片重新允许自动挂字幕
+    subtitleManual = false;
+    if (bridge && bridge.setSidAuto) bridge.setSidAuto();
+    return p;
   }
 
   function fitHint(v) {
@@ -1733,11 +2254,9 @@
     if (!v) return;
     if (!isFitMode(appSettings.fit)) appSettings.fit = 'contain';
     v.style.objectFit = appSettings.fit;
-    // object-fit 变化不改变元素尺寸，ResizeObserver 收不到通知，必须显式广播：
-    // 位图字幕的覆盖层和文本字幕层的定位都要按新的可视画面框重算。
-    try {
-      document.dispatchEvent(new CustomEvent('bplayer:fit', { detail: { fit: appSettings.fit } }));
-    } catch (e) { /* 老内核不支持 CustomEvent 构造函数时忽略，定位会在下次 resize 时纠正 */ }
+    // mpv 的画面矩形也随 fit 变：宿主子窗口是独立 Win32 窗口，object-fit 影响不到它，
+    // 必须按新的可见画面框重算一次（否则「裁剪/拉伸」只改了 CSS，画面还是原来那块）。
+    syncMpvRect();
     if (!silent) toast('画面：' + fitLabel(appSettings.fit) + ' — ' + fitHint(appSettings.fit));
   }
 
@@ -1784,7 +2303,7 @@
   }
 
   // ---- 停止播放（关闭当前视频，回到空态）----
-  // 实现在 initDesktop 里：要碰字幕/音轨/PGS/续播那一堆块内状态，顶层的函数声明
+  // 实现在 initDesktop 里：要碰字幕/音轨/续播那一堆块内状态，顶层的函数声明
   // 看不到它们（index.html 是 IIFE + 二级块）。这里只留一个转发变量。
   var stopPlaybackRef = null;
 
@@ -1865,6 +2384,7 @@
     '<path d="M21 13v2a4 4 0 0 1-4 4H3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
   function mountLoopSetting() {
+    if (!art || !art.setting) return;
     art.setting.add({
       width: art.constructor.SETTING_ITEM_WIDTH,
       name: 'loop',
@@ -1884,14 +2404,14 @@
   }
 
   /* ---- 字幕样式（字号 / 颜色 / 描边）与延时 ----
-   * 字号 32/38/44（默认 32）、颜色 白/黄/青（默认白）、描边默认关；位置固定叠在画面内
-   * 底部（2026-12-13 起去掉了「画面下方」选项和整行位置选择，布局只剩这一种）。
-   * 字号只对**文本字幕**生效：srt/vtt/ass/ssa 都先转成 SRT 交给 Artplayer 渲染，
-   * ASS 脚本自带的字号样式在转换时就被丢掉了，统一用这里设定的值。PGS 是位图，
-   * 只随画面尺寸等比缩放，字号/颜色/描边对它没有任何作用（用户反馈"改字号 PGS
-   * 没反应"不是 bug）。
-   * 改动即保存：改任一项立即预览当前片并写 localStorage，以后打开的片沿用；「重置为
-   * 默认」同样落盘。2026-12-13 去掉了「保存」按钮，不再存在"未保存的预览"状态。
+   * 字号 32/38/44（默认 32）、颜色 白/黄/青（默认白）、描边默认关；
+   * 位置固定叠在画面内底部（对齐 main：去掉「画面下方」选项和整行位置选择）、
+   * 延时 ±10.0s（负数=字幕更早，换片归零）。
+   * 这些值直接下发成 mpv 的 sub-scale / sub-color / sub-outline-size / sub-pos / sub-delay。
+   * 字号只对**文本字幕**生效（libass 渲染）；PGS/VobSub 是位图，mpv 不缩放它，
+   * 字号/颜色/描边对位图没有作用 —— 那是片源自带的图形，不是 bug。
+   * 改动即保存：改任一项立即预览当前片并写 localStorage，以后打开的片沿用；
+   * 「重置为默认」同样落盘。对齐 main 后不再有「保存」按钮和未保存预览状态。
    * 延时永不落盘：它和这一部片的时间轴对齐关系强相关，换片必须归零。
    */
   var SUB_STYLE_KEY = 'bplayer_subtitle_style';
@@ -1899,15 +2419,8 @@
   var SUB_SIZE_STEPS = [32, 38, 44];
   var SUB_COLORS = ['#ffffff', '#ffff00', '#00ffff'];
   var SUB_DELAY_LIMIT = 10000; // ±10.0s
-  // 描边开启时的 8 方向阴影（Artplayer 默认就是拿这招冒充描边）。关闭时写 text-shadow:none
-  // 把它整套盖掉 —— 只把 --art-subtitle-border 设成透明是不够的，玩家容器还继承了
-  // --art-text-shadow-color 那层阴影。
-  var SUB_OUTLINE_SHADOW = '0 0 2px rgba(0,0,0,.92),1px 0 1px #000,0 1px 1px #000,-1px 0 1px #000,' +
-    '0 -1px 1px #000,1px 1px 1px #000,-1px -1px 1px #000,1px -1px 1px #000,-1px 1px 1px #000';
   var subStyle = { size: 32, color: '#ffffff', outline: false };
   var subDelayMs = 0;       // 当前片的字幕延时（毫秒，负=更早）；永不持久化
-  var subSourceText = '';   // 当前文本字幕的原始 SRT 文本（改延时要在它上面重做位移）
-  var subSourceItem = null; // 原文对应的菜单条目（重建时还要靠它认领归属 / 菜单高亮）
 
   function defaultSubStyle() { return { size: 32, color: '#ffffff', outline: false }; }
   function isSubSize(v) {
@@ -1955,130 +2468,81 @@
     } catch (e) { /* 忽略持久化失败 */ }
   }
 
-  function subtitleEl() {
-    if (!art) return null;
-    return (art.template && art.template.$subtitle) || document.querySelector('#player .art-subtitle');
-  }
-  // 自定义属性只能走 setProperty：Artplayer 的 subtitle.style() 内部是 setStyles → setStyle，
-  // 而 setStyle 就是 `el.style[key] = value`（直接赋值）。实测对 '--art-subtitle-bottom'
-  // 这类自定义属性无效（赋值后 getComputedStyle 不变），必须显式写 CSS 变量。
-  function setSubtitleVar(name, value) {
-    var el = subtitleEl();
-    if (!el || !el.style || !el.style.setProperty) return;
-    try { el.style.setProperty(name, value); } catch (e) { }
-  }
-
-  // 字号 / 颜色 / 描边：字号走 CSS 变量（.art-subtitle 的 font-size 读的就是它），
-  // 颜色和阴影走 inline（这两条没有 !important，普通 inline 就够）
+  /* ---- 字幕样式（P3：Web 层字幕已删除，字幕全部由 mpv 渲染） ----
+   * 字号/颜色/描边/位置/延时的唯一出口是 pushMpvSubtitleStyle()（mpv 的 sub-* 属性）。
+   * 保留语义化入口：样式面板、换片、重置都通过它把当前样式套一遍。 */
   function applySubtitleStyle() {
-    if (!art || !art.subtitle) return;
-    setSubtitleVar('--art-subtitle-font-size', subStyle.size + 'px');
-    art.subtitle.style({
-      color: subStyle.color,
-      // 描边默认关：Artplayer 的 .art-subtitle 自带 8 方向 text-shadow 冒充描边，必须显式盖掉
-      textShadow: subStyle.outline ? SUB_OUTLINE_SHADOW : 'none',
-      textAlign: 'center',
-    });
-    layoutSubtitle();
+    pushMpvSubtitleStyle(false);
   }
 
-  // ---- 烧录黑边的内容边界检测 ----
-  // 2.39:1 压成 1080p 的片子，黑边是烧在帧里的，videoPictureBox() 量不出来（它只认容器
-  // 里的画面框），按整帧取 5% 字幕就会落进黑边里。这里把当前帧缩到一张小画布上，从
-  // 顶/底往中间数连续的全黑行，得到真实内容在画面框里的上下边界（比例 0..1）。
-  // 黑边是烧死的、整片不变，所以只做单调更新（内容区只变大）：暗场镜头把黑边看得更厚
-  // 只会让结果更保守，不会把字幕往下拽；等亮一点的帧出现再把内容区撑开，位置带
-  // bottom 过渡不突兀。整帧全黑 / 画布被污染（读不到像素）时不更新，退回按整帧算。
-  var contentBounds = { top: 0, bottom: 1, sampled: false }; // 内容顶边 / 底边占画面框高度的比例
-  var contentCanvas = null;
-  var contentSampleAt = 0;
-  var contentReadBlocked = false;
-  var CONTENT_SAMPLE_SIZE = 96; // 缩略图边长，行分辨率约 1%
-  var CONTENT_ROW_LUMA = 30;    // 一行里最亮的通道值超过它才算有内容（烧录黑边是纯黑）
-  function resetContentBounds() {
-    contentBounds.top = 0;
-    contentBounds.bottom = 1;
-    contentBounds.sampled = false;
-    contentSampleAt = 0;
+  /* ---- 字幕样式下发到 mpv（P2）----
+   * mpv 通路下字幕是 libass / 位图解码器**直接画进 mpv 子窗口**的，CSS 改不到它们。
+   * 字号/颜色/描边/位置/延时都得写成 mpv 属性；而 mpv 属性是播放器全局、跨文件保留的，
+   * 所以这里按值去重（拖延时滑块的每个 input、每次 resize 都会走到这里）。
+   *
+   * 两套 sub-pos 语义（手机仓 2026-11-19 实测）：
+   *   文本字幕：位置 = 百分比 × **窗口高度**（桌面 = 可见画面宿主窗口）
+   *   位图字幕（PGS/VobSub）：只平移「画布下半部」的对象，`100` = 位移 0 = 保持片源原位置
+   * 同一个百分比喂两边必然错一边，所以按当前选中轨的 codec 分派。
+   * **判断类型看 codec，不能看 track-list 的 image 字段** —— mpv 对 hdmv_pgs_subtitle
+   * 返回 image:false，照它判断会让 PGS 被塞一个窗口百分比，位置就飘了。
+   */
+  var MPV_SUB_COLORS = { '#ffffff': '#FFFFFF', '#ffff00': '#FFFF00', '#00ffff': '#00FFFF' };
+  var MPV_IMAGE_SUB_CODECS = /^(hdmv_pgs_subtitle|dvd_subtitle|dvb_subtitle|xsub)$/;
+  var mpvStylePushed = { delay: null, scale: null, color: '', border: null, pos: null };
+  var MPV_SUB_BOTTOM_RATIO = 0.05; // 字幕底边离可见画面底边 = 画面高的 5%（对齐 main 的固定布局）
+
+  // 32px 锚定 mpv 默认 sub-scale=1：没动过设置的人观感不变，其余档位按比例放大。
+  function mpvSubScale(size) {
+    var n = Number(size);
+    if (!(n > 0)) n = defaultSubStyle().size;
+    var scale = n / 32;
+    return Math.round(Math.max(0.5, Math.min(3, scale)) * 1000) / 1000;
   }
-  function sampleContentBounds() {
-    if (contentReadBlocked || !art || !art.video) return;
-    var v = art.video;
-    if (!v.videoWidth || !v.videoHeight || v.readyState < 2) return; // 还没有解码出帧
-    try {
-      if (!contentCanvas) {
-        contentCanvas = document.createElement('canvas');
-        contentCanvas.width = CONTENT_SAMPLE_SIZE;
-        contentCanvas.height = CONTENT_SAMPLE_SIZE;
-      }
-      var ctx = contentCanvas.getContext('2d', { willReadFrequently: true });
-      ctx.drawImage(v, 0, 0, CONTENT_SAMPLE_SIZE, CONTENT_SAMPLE_SIZE);
-      var px = ctx.getImageData(0, 0, CONTENT_SAMPLE_SIZE, CONTENT_SAMPLE_SIZE).data;
-      var rows = CONTENT_SAMPLE_SIZE, cols = CONTENT_SAMPLE_SIZE;
-      var rowHasContent = function (y) {
-        var base = y * cols * 4;
-        for (var x = 0; x < cols; x++) {
-          var i = base + x * 4;
-          if (px[i] > CONTENT_ROW_LUMA || px[i + 1] > CONTENT_ROW_LUMA || px[i + 2] > CONTENT_ROW_LUMA) return true;
-        }
-        return false;
-      };
-      var top = 0;
-      while (top < rows && !rowHasContent(top)) top++;
-      var bottom = rows;
-      while (bottom > top && !rowHasContent(bottom - 1)) bottom--;
-      if (top >= bottom) return; // 整帧全黑：这一帧不提供信息，保持原值
-      var topFrac = top / rows;
-      var bottomFrac = bottom / rows;
-      if (contentBounds.sampled && topFrac >= contentBounds.top && bottomFrac <= contentBounds.bottom) return; // 没有更薄的黑边
-      // 第一次采到有效帧直接采用；之后只允许内容区变大（黑边变薄）
-      if (!contentBounds.sampled || topFrac < contentBounds.top) contentBounds.top = topFrac;
-      if (!contentBounds.sampled || bottomFrac > contentBounds.bottom) contentBounds.bottom = bottomFrac;
-      contentBounds.sampled = true;
-      layoutSubtitle(); // 黑边量变了：字幕位置跟着重排
-    } catch (e) {
-      // 画布被污染（视频跨域且没有 CORS 授权）时读不到像素：放弃检测，按整帧算。
-      contentReadBlocked = true;
+
+  function mpvSubTracks() {
+    var mpv = window.DesktopMpv;
+    if (!mpv || typeof mpv.tracks !== 'function') return [];
+    return (mpv.tracks() || []).filter(function (t) { return t && t.type === 'sub'; });
+  }
+
+  function mpvSubSelected() {
+    var subs = mpvSubTracks();
+    for (var i = 0; i < subs.length; i++) if (subs[i].selected) return subs[i];
+    return null;
+  }
+
+  function mpvSubIsImage() {
+    var t = mpvSubSelected();
+    return !!(t && MPV_IMAGE_SUB_CODECS.test(String(t.codec || '').toLowerCase()));
+  }
+
+  // 文本字幕的 sub-pos 百分比。桌面宿主窗口就是「可见画面」，底边内缩 5% 即 95；
+  // 位置固定，不再给用户「画面下方」选项。位图由调用方固定给 100。
+  function mpvSubPosPercent() {
+    return Math.round((1 - MPV_SUB_BOTTOM_RATIO) * 10000) / 100;
+  }
+
+  function pushMpvSubValue(key, method, value) {
+    if (mpvStylePushed[key] === value) return;
+    var mpv = window.DesktopMpv;
+    if (!mpv || typeof mpv[method] !== 'function') return;
+    mpvStylePushed[key] = value;
+    mpv[method](value);
+  }
+
+  // force=true：换片/换轨之后强制重推（延时是「仅当前片」的，mpv 属性却跨文件保留）。
+  function pushMpvSubtitleStyle(force) {
+    if (!mpvLayer() || !window.DesktopMpv) return;
+    if (force === true) {
+      mpvStylePushed.delay = null;
+      mpvStylePushed.pos = null;
     }
-  }
-  // 播放中每秒最多采一次：采样本身很轻（96×96 缩略图），没必要每个 timeupdate 都画一遍
-  function sampleContentBoundsThrottled() {
-    var now = Date.now();
-    if (now - contentSampleAt < 1000) return;
-    contentSampleAt = now;
-    sampleContentBounds();
-  }
-  // 按检测到的内容边界把画面框收窄到真实画面；还没采到有效帧时原样返回
-  function contentPictureBox(box) {
-    if (!contentBounds.sampled) return box;
-    return {
-      x: box.x,
-      y: box.y + box.h * contentBounds.top,
-      w: box.w,
-      h: box.h * (contentBounds.bottom - contentBounds.top),
-    };
-  }
-
-  // 位置：竖向只能靠 CSS 变量。vendor 里 .art-video-player.art-lock .art-subtitle 的
-  // bottom 带 !important（inline 盖不住），而 .art-control-show 又在这个变量上叠加控制栏
-  // 高度 —— 那是 Artplayer 自带的"字幕别被控制栏压住"行为，保留（暂停时控制栏常显，
-  // 不叠加的话字幕会被进度条压住）。横向 left/width 没有 !important，走 inline。
-  function layoutSubtitle() {
-    if (!art) return;
-    var host = (art.template && (art.template.$player || art.template.$container)) || $('player');
-    var v = art.video;
-    var el = subtitleEl();
-    if (!host || !v || !el) return;
-    var hostW = host.clientWidth;
-    var hostH = host.clientHeight;
-    // 必须按「实际可见画面」算：有黑边时容器比画面大一圈，按容器算字幕会坐到黑边上；
-    // 烧录黑边（帧里自带的）画面框量不出来，再按 contentPictureBox() 收窄到真实内容
-    var box = videoPictureBox(hostW, hostH, v.videoWidth, v.videoHeight, appSettings.fit);
-    if (!box) return;
-    var lay = subtitleLayout(hostW, hostH, contentPictureBox(box));
-    if (!lay) return;
-    setSubtitleVar('--art-subtitle-bottom', lay.bottom + 'px');
-    art.subtitle.style({ left: lay.left + 'px', width: lay.width + 'px', maxHeight: lay.maxHeight + 'px' });
+    pushMpvSubValue('delay', 'setSubDelay', Math.round(Number(subDelayMs) || 0) / 1000);
+    pushMpvSubValue('scale', 'setSubScale', mpvSubScale(subStyle.size));
+    pushMpvSubValue('color', 'setSubColor', MPV_SUB_COLORS[subStyle.color] || MPV_SUB_COLORS['#ffffff']);
+    pushMpvSubValue('border', 'setSubBorder', subStyle.outline ? 3 : 0);
+    pushMpvSubValue('pos', 'setSubPos', mpvSubIsImage() ? 100 : mpvSubPosPercent());
   }
 
   // 延时文案：+1.2s / -0.5s / 0.0s
@@ -2093,6 +2557,9 @@
     if (v < -SUB_DELAY_LIMIT) v = -SUB_DELAY_LIMIT;
     subDelayMs = Math.round(v / 100) * 100; // 0.1s 步进，和滑块对齐
     updateSubDelayLabel();
+    // mpv 通路：滑块 input 阶段就下发 delay（属性写入是毫秒级，能即时预览；
+    // 网盘片每拖一次都重建一遍 Web 层字幕才是重活，这里没有重建）
+    pushMpvSubtitleStyle(false);
     return subDelayMs;
   }
   function updateSubDelayLabel() {
@@ -2103,7 +2570,7 @@
   }
 
   // 面板控件是 DOM 状态：打开面板 / 换片 / 重置之后必须从运行时状态刷一遍，
-  // 否则滑块和单选显示的是上一次的值（没打开过时读到的只是 HTML 初值）。
+  // 否则滑块和颜色按钮显示的是上一次的值（没打开过时读到的只是 HTML 初值）。
   function refreshSubStyleControls() {
     var sel = $('subSize');
     if (sel) sel.value = String(subStyle.size);
@@ -2193,7 +2660,7 @@
         ul.appendChild(li);
       });
       $('plCount').textContent = playlist.length ? playlist.length + ' 集' : '';
-      refreshNextControl();
+      refreshNextControl();   // 列表/当前集变化后同步「下一集」可用性
     }
 
     async function loadPlaylist(dir, open) {
@@ -2244,16 +2711,7 @@
       }, 30);
     }
 
-    // ---- 音轨编码探测 + 外挂音轨（audio-track 插件） ----
-    // 依据实测：DTS/TrueHD/AC-4/DRA/LPCM 内核解不了（无声）；AC-3/E-AC-3 随 WebView2 与系统解码器而定。
-    // 死编码 → 后台把指定音轨转成独立 (音轨N).mka（视频不动，仍从原文件播），audio-track 插件同步外挂；
-    // 已有 (AAC).mkv 整片缓存 → 直接换源自包含播放；只有 AC-3 等不可靠编码 → 仅提示不转换。
-    var probeToken = 0;
-    // 音轨转码与字幕抽取是后端两个独立的任务槽，前端必须各记各的：
-    // 两者共用一组全局记账位时，音轨先完成后会把字幕任务的状态一起清掉，
-    // 随后到达的字幕完成事件会被当成过期事件丢弃 —— 字幕永远挂不上，等待状态还残留。
-    var audioJob = { video: '', ordinal: -1 };          // 音轨转码（ordinal 1-based）
-    var subJob = { video: '', index: -1, item: null };  // 内嵌字幕抽取（index 只作记录/诊断用）
+    // ---- 轨道/字幕状态（mpv 通路；音轨与字幕的权威都是 mpv 的 track-list） ----
     var currentVideoPath = '';  // 当前播放的源视频（归一化路径）
     // 下面三个代际是同一类东西：异步请求回来时，用户可能已经改主意了。
     // 用代际而不是「比一下 currentVideoPath」：后者挡不住「fs_stat 还没回来、
@@ -2261,106 +2719,17 @@
     var videoLoadSeq = 0;       // 换片代际：每次 desktopLoadVideo 自增
     var dropSeq = 0;            // 拖放代际：一次拖放里有多个 await，后一次拖放让前一次作废
     var playlistSeq = 0;        // 播放列表代际：并发扫描时只让最后一次写状态
-    var externalOrdinal = -1;   // 当前挂载的外挂音轨序号；-1 = 无
-    var probeTracks = null;     // 最近一次探测的音轨列表（仅 audio）
-    var probeDurationUs = null;
-    var probeFailed = false;    // 最近一次 probe_mkv_tracks 失败：入口仍要可见，便于重试
-    var fullCacheActive = false; // 已换到自包含 (AAC).mkv 播放
-    var subItems = [];          // 字幕菜单条目（外挂文件 + 内嵌轨 + PGS 位图轨）
+    var subItems = [];          // 字幕菜单条目（mpv 轨 + 拖入的外挂文件）
     var mountedSubId = '';      // 当前挂载的字幕条目 id；'' = 关闭
     var droppedSubs = [];       // 拖进窗口的字幕文件（不在视频同目录也能用；换片清空）
-    /* B4：手动选择令牌（按当前视频归属，desktopLoadVideo 换片时复位）。
-     * 自动挂字幕 / 自动配对弹幕都是"猜"，用户一旦自己选过，晚到的自动结果就不能再顶掉
-     * 他的选择 —— 桌面版以前没这两个开关，手动选的轨会被几秒后回来的自动结果覆盖。
-     * 关闭字幕 / 清空弹幕不置 manual：关掉不等于"我想要手动"，以后自动匹配仍应生效。 */
-    var subtitleManual = false;
-    var danmakuManual = false;
-    // 用户当前字幕选择的代际：每次"改选 / 关闭"自增（与末尾 transcode JOB_GEN 同一套路，
-    // 只增不减 —— 归零会让更早发出的请求重新"命中"）。所有异步回来的字幕回包
-    // （外挂转 SRT、内嵌抽取、PGS 索引）落地前都要比一下这个号，落后了就丢弃。
-    var subPickSeq = 0;
+    var danmakuManual = false;  // 手动选过弹幕：自动配对不许再顶掉它
+    /* mpv 通路下轨道与字幕的权威是 mpv 自己的 track-list；解码/渲染全在 mpv，
+     * 前端只做菜单映射（P3 已删掉「探 MKV 轨 → 转码/抽字幕/解位图 → 前端贴层」整套旧链路）。 */
+    var mpvMode = !!mpvLayer();
+    var mpvAudioList = [];      // 当前 mpv 音频轨（track-list 原样元素）
+    var mpvSubList = [];        // 当前 mpv 字幕轨（track-list 原样元素）
+    var mpvMenuSig = '';        // 上一次重建菜单时的轨道签名：没变化就不重建（避免面板闪）
 
-    function codecName(c) {
-      if (c.indexOf('A_DTS') === 0) return 'DTS（含 DTS-HD）';
-      if (c === 'A_TRUEHD') return 'TrueHD';
-      if (c === 'A_AC4') return 'AC-4';
-      if (c === 'A_DRA') return 'DRA';
-      if (c === 'A_AC3') return 'AC-3';
-      if (c === 'A_EAC3') return 'E-AC-3';
-      if (c.indexOf('A_PCM') === 0) return 'LPCM';
-      if (c === 'S_TEXT/UTF8' || c === 'S_TEXT/ASCII') return 'SRT';
-      if (c === 'S_TEXT/ASS' || c === 'S_TEXT/SSA') return 'ASS';
-      if (c === 'S_TEXT/WEBVTT') return 'WebVTT';
-      if (c.indexOf('S_HDMV/PGS') === 0) return 'PGS';
-      if (c.indexOf('S_VOBSUB') === 0) return 'VobSub';
-      return c;
-    }
-
-    // 内核（Chromium）没有 DTS / TrueHD / AC-4 / DRA 解码器
-    function isDeadCodec(codec) {
-      var c = String(codec || '').toUpperCase();
-      return c.indexOf('A_DTS') === 0 || c === 'A_TRUEHD' || c === 'A_AC4' || c === 'A_DRA';
-    }
-
-    function classifyAudio(tracks) {
-      var audios = (tracks || []).filter(function (t) { return t.kind === 'audio'; });
-      var res = { count: audios.length, dead: 0, deadNames: [], shakyNames: [], audioIndex: -1, defDead: false, pin: false };
-      audios.forEach(function (t, i) {
-        var c = String(t.codec || '').toUpperCase();
-        if (isDeadCodec(c)) { res.dead++; res.deadNames.push(codecName(c)); }
-        else if (c === 'A_AC3' || c === 'A_EAC3' || c.indexOf('A_PCM') === 0) res.shakyNames.push(codecName(c));
-        if (res.audioIndex < 0 && t.default) res.audioIndex = i; // 默认目标：default 音轨，否则第一条
-      });
-      if (res.audioIndex < 0) res.audioIndex = 0;
-      var uniq = function (a) { return a.filter(function (v, i) { return a.indexOf(v) === i; }); };
-      res.deadNames = uniq(res.deadNames);
-      res.shakyNames = uniq(res.shakyNames);
-
-      // 内核的选轨规则是「第一条它能解的」，只有那条恰好是默认轨时行为才正确。
-      // pin = 内核会选中非默认轨（默认轨解不了，或它前面还有别的可解轨），必须由我们接管。
-      var def = audios[res.audioIndex];
-      res.defDead = !!def && isDeadCodec(def.codec);
-      var firstPlayable = -1;
-      for (var i = 0; i < audios.length; i++) {
-        if (!isDeadCodec(audios[i].codec)) { firstPlayable = i; break; }
-      }
-      // 一条音轨都没有时「内核会选错轨」无从谈起，别给出 pin=true
-      res.pin = audios.length > 0 && firstPlayable !== res.audioIndex;
-      return res;
-    }
-
-    // 决策层：要不要接管音频管线。把「算」和「做」分开，这段逻辑才能被离线单测
-    // 覆盖（`npm run test:audio` 会直接抠本文件里的源码来跑）。
-    //
-    // native=true：内核自己就会选中默认轨，什么都不用做。
-    // native=false：必须隔离原轨 + 外挂 mka，否则会播出用户没要的轨。
-    function audioPlan(tracks) {
-      var c = classifyAudio(tracks);
-      var audios = (tracks || []).filter(function (t) { return t.kind === 'audio'; });
-      var def = audios[c.audioIndex];
-      var pin = c.count > 0 && c.pin;
-      return {
-        count: c.count,
-        pin: pin,
-        index: c.audioIndex,
-        defDead: c.defDead,
-        // 默认轨的编码名。pin 但没有死编码轨时（双 AAC）deadNames 是空的，用默认轨自己的编码兜底。
-        label: c.deadNames.join(' / ') || (def ? codecName(String(def.codec || '').toUpperCase()) : ''),
-        shake: c.shakyNames,
-        native: !pin
-      };
-    }
-
-    // 音轨菜单入口的显示条件。三件事各自都足以让用户需要这个入口：
-    // 1) 有死编码轨（DTS/TrueHD/PCM…）：必须转码才有声；
-    // 2) pin：默认轨内核解不了、或者内核会跳过它去播别的轨（双 AAC 常见），必须接管；
-    // 3) **不止一条音轨**：哪怕每条都能直解、默认轨也选对了（5 条全 AC-3 的片子就是
-    //    这种），用户照样会想换一条语言听 —— 没入口等于告诉他"这文件只有一条轨"。
-    //    第 3 条以前漏了，所以多音轨全 AC-3 的片子里音轨按钮根本不出现。
-    function needsAudioEntry(tracks) {
-      var c = classifyAudio(tracks);
-      return c.count > 1 || (c.count > 0 && (c.dead > 0 || c.pin));
-    }
 
     // 音轨链路诊断：结果累积在 window.__bplayerDiag，出问题时可从 DevTools 直接读
     function diag(step, data) {
@@ -2371,548 +2740,297 @@
       } catch (e) { }
     }
 
-    function handleAudioCodecs(path, name) {
-      if (!/\.(mkv|mka|webm)$/i.test(name)) return;
-      var token = ++probeToken;
-      probeFailed = false;
-      invoke('probe_mkv_tracks', { path: path }).then(function (probe) {
-        diag('probe', { token: token, now: probeToken, tracks: (probe.tracks || []).length });
-        if (token !== probeToken) { diag('probe-stale'); return; }
-        probeTracks = (probe.tracks || []).filter(function (t) { return t.kind === 'audio'; });
-        probeDurationUs = probe.duration_us || null;
-        probeFailed = false;
-        try { refreshAudioMenu(); } catch (e) { diag('menu-err', { err: String(e) }); }
-        try { buildSubtitleMenu(path, probe.tracks, token); } catch (e) { diag('sub-err', { err: String(e) }); }
-        var c = classifyAudio(probe.tracks);
-        diag('classify', c);
-        var plan = audioPlan(probe.tracks);
-        diag('plan', plan);
-        if (!plan.count) return;
-        if (plan.native && !plan.shake.length) { diag('audio-ok-native'); return; }
-        var fullCache = fullAacPath(path);
-        invoke('fs_stat', { path: fullCache }).then(function (st) {
-          diag('fullcache', { kind: st.kind });
-          if (token !== probeToken) { diag('stat-stale'); return; }
-          if (st.kind === 'file') {
-            switchToAudioCache(path, fullCache, st.size, true); // 整片缓存命中：静默换源
-            return;
-          }
-          // 内核「第一条能解的轨道」恰好就是默认轨：交给内核即可
-          if (plan.native) {
-            // 不再提示「编码不可靠、可能无声」：内核真解不了时用户自己听得出来，
-            // 音轨菜单就在那儿，每次开片先恐吓一句只是多一条噪音。
-            diag('audio-native-default');
-            return;
-          }
-          // 内核会选中非默认轨（默认轨解不了，或它前面还有别的可解轨）。
-          // 绝不让它替用户换轨：先隔离视频音频，宁可静音也不能放出错的轨。
-          diag('audio-pin-required', { idx: plan.index, defDead: plan.defDead });
-          isolateVideoAudio();
-          diag('ensure', { idx: plan.index });
-          // manual=false：自动路径。已有 mka 缓存照样直接用，只有需要新转时才看设置开关。
-          try { ensureAudioTrack(path, probeDurationUs, plan.index, plan.label, false, plan.defDead ? 'dead' : 'pin'); }
-          catch (e) { diag('ensure-err', { err: String(e) }); }
-        }).catch(function (e) { diag('fullcache-err', { err: String(e) }); });
-      }).catch(function (e) {
-        diag('probe-err', { err: String(e) });
-        // 探测失败（文件损坏 / 命令超时 / 不是真的 MKV）以前只写 diag：字幕菜单和外挂字幕
-        // 扫描都挂在成功分支里，用户于是既没有字幕菜单、也没有音轨入口，无声且无从自救。
-        // 外挂扫描（scan_subtitles）不依赖 probe 结果，这里传 null 轨表照样能建出
-        // 「只有外挂字幕」的菜单。旧的失败属于旧片就别动新片的状态。
-        if (token !== probeToken) return;
-        probeFailed = true;
-        try { buildSubtitleMenu(path, null, token); } catch (e2) { diag('sub-err', { err: String(e2) }); }
-        try { refreshAudioMenu(); } catch (e3) { diag('menu-err', { err: String(e3) }); }
-        // 不贴文件名：用户刚打开的就是这部片，写出来只会把提示撑成两行
-        toast('音轨信息读取失败，可在「音轨」菜单里重试；字幕仍可手动选择', 8000);
+    /* ================= P2：mpv 轨道菜单（字幕 / 音轨） =================
+     * 数据源统一是 mpv 的 track-list（`window.DesktopMpv.tracks()` 返回数组）：
+     *   { id, type: 'video'|'audio'|'sub', codec, lang, title, default, selected,
+     *     external, 'external-filename', 'demux-channel-count' ... }
+     * 旧那套「探 MKV 轨 / 抽字幕 / 解位图」已随 P3 整体删除，这里只映射 mpv 的真值。
+     */
+
+    function mpvAllTracks() {
+      var mpv = window.DesktopMpv;
+      if (!mpv || typeof mpv.tracks !== 'function') return [];
+      var list = mpv.tracks();
+      return list instanceof Array ? list : [];
+    }
+
+    // mpv 的 codec 是小写字符串（aac / ac3 / truehd / subrip / hdmv_pgs_subtitle…），
+    // 和 MKV 的 CodecID（A_AAC / S_TEXT/UTF8）不是一个体系，不要拿它去比对 MKV 的 CodecID。
+    function mpvCodecLabel(codec) {
+      var c = String(codec || '').toLowerCase();
+      if (!c) return '';
+      var map = {
+        aac: 'AAC', ac3: 'AC-3', eac3: 'E-AC-3', truehd: 'TrueHD', dts: 'DTS', dts_hd: 'DTS-HD',
+        flac: 'FLAC', opus: 'Opus', mp3: 'MP3', vorbis: 'Vorbis', alac: 'ALAC', wavpack: 'WavPack'
+      };
+      if (map[c]) return map[c];
+      if (c.indexOf('pcm_') === 0 || c.indexOf('pcm') === 0) return 'LPCM';
+      return c.toUpperCase();
+    }
+
+    function mpvSubCodecLabel(codec) {
+      var c = String(codec || '').toLowerCase();
+      if (c === 'hdmv_pgs_subtitle') return 'PGS 位图';
+      if (c === 'dvd_subtitle') return 'VobSub 位图';
+      if (c === 'dvb_subtitle') return 'DVB 位图';
+      if (c === 'xsub') return 'XSUB 位图';
+      if (c === 'subrip') return 'SRT';
+      if (c === 'ass' || c === 'ssa') return 'ASS';
+      if (c === 'webvtt') return 'WebVTT';
+      if (c === 'mov_text') return 'mov_text';
+      return c ? c.toUpperCase() : '文本';
+    }
+
+    function mpvSubIsImageCodec(codec) {
+      return MPV_IMAGE_SUB_CODECS.test(String(codec || '').toLowerCase());
+    }
+
+    /**
+     * 未选中任何字幕轨时自动挂哪一条（对齐 main 的 autoMountSubtitle 优先级）：
+     * 外挂（含 --sub-auto=fuzzy 已拉起的同目录字幕）> 内嵌文本 default >
+     * 内嵌位图 default > 唯一一条内嵌文本轨 > 位图兜底 > 不选。
+     * 双 default 时文本必须先于位图，不能按 track-list 顺序让 PGS 抢走 SRT；
+     * 也不能按 mpvSubList[0] 盲选：mpv 常把内嵌轨排在外挂前面。
+     */
+    function pickAutoSubtitle(tracks) {
+      if (!tracks || !tracks.length) return null;
+      var i, t;
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && String(t['external-filename'] || '')) return t;
+      }
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && t.default && !mpvSubIsImageCodec(t.codec)) return t;
+      }
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && t.default) return t;
+      }
+      var textTracks = [];
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && !mpvSubIsImageCodec(t.codec)) textTracks.push(t);
+      }
+      if (textTracks.length === 1) return textTracks[0];
+      for (i = 0; i < tracks.length; i++) {
+        t = tracks[i];
+        if (t && mpvSubIsImageCodec(t.codec)) return t;
+      }
+      return null;
+    }
+
+    function mpvAudioSelected() {
+      for (var i = 0; i < mpvAudioList.length; i++) if (mpvAudioList[i].selected) return mpvAudioList[i];
+      return null;
+    }
+
+    function mpvTracksSignature(all) {
+      var s = [];
+      for (var i = 0; i < all.length; i++) {
+        var t = all[i] || {};
+        s.push([t.type, t.id, t.selected ? 1 : 0, t.default ? 1 : 0, t.codec || '', t.title || '', t.lang || '',
+          t['external-filename'] || ''].join(','));
+      }
+      // 拖进来的字幕文件（mpv 还没拉起的那些）也在菜单里，签名要带上
+      s.push('dropped:' + droppedSubs.map(normPath).join('|'));
+      return s.join(';');
+    }
+
+    /**
+     * 按 mpv 的 track-list 重建字幕菜单 / 音轨菜单。
+     *
+     * 字幕条目：
+     *   kind 'mpv'      = 已经在 track-list 里的轨（内嵌，或 sub-auto=fuzzy 已拉起的外挂）。
+     *                     切轨就是 setSid(id)，**绝不能再 addSub** —— 同一条外挂字幕会
+     *                     出现两条同名轨（手机仓实测踩过）。
+     *   kind 'mpvFile'  = 用户拖进窗口、mpv 还没拉起的磁盘文件。这类才走 addSub(path, true)。
+     *                     （同目录同基名的字幕由 --sub-auto=fuzzy 在 loadfile 时自己拉起，
+     *                     已经进 track-list，不会再列第二遍。）
+     * 高亮只认 mpv 的 selected（真值在 mpv，前端不自己记账）。
+     */
+    function refreshMpvMenus() {
+      if (!mpvMode) return;
+      var all = mpvAllTracks();
+      var sig = mpvTracksSignature(all);
+      if (sig === mpvMenuSig) return; // 没变化就别重建（面板开着时重建会闪）
+      mpvMenuSig = sig;
+
+      mpvAudioList = all.filter(function (t) { return t && t.type === 'audio'; });
+      mpvSubList = all.filter(function (t) { return t && t.type === 'sub'; });
+
+      // 外挂轨按 external-filename 建索引：已经进 track-list 的文件不再列第二遍
+      var loadedExt = {};
+      mpvSubList.forEach(function (t) {
+        var f = t && t['external-filename'];
+        if (f) loadedExt[normPath(f)] = t.id;
       });
-    }
 
-    // 确保某条音轨的外挂 mka 存在：命中缓存直接挂载（不受设置开关影响），
-    // 未命中才转码；manual=false 且「自动转换」关闭时不启动转码，只静音并提示。
-    // reason：'dead' = 默认轨内核解不了；'pin' = 默认轨能解但内核会跳过去播别的轨。
-    // 两者都归到「转默认轨」，只是给用户的解释不一样。
-    function ensureAudioTrack(path, durationUs, audioIdx, label, manual, reason) {
-      // 一旦决定走外挂音轨就先隔离视频音频：Chromium 自己会挑它解得了的那条轨
-      // （潘神实测：它跳过两条 DTS，直接播了第 3 条 AC-3），不隔离就会放出错的轨。
-      isolateVideoAudio();
-      var ordinal = audioIdx + 1;
-      invoke('transcode_target', { videoPath: path, audioIndex: audioIdx }).then(function (mkaPath) {
-        diag('target', { ordinal: ordinal, tail: String(mkaPath).slice(-28) });
-        if (normPath(currentVideoPath) !== normPath(path)) { diag('target-stale'); return; }
-        invoke('fs_stat', { path: mkaPath }).then(function (st) {
-          diag('mka-stat', { kind: st.kind });
-          if (normPath(currentVideoPath) !== normPath(path)) return;
-          if (st.kind === 'file') { engageExternalAudio(path, mkaPath, ordinal, true); return; }
-          if (!manual && !appSettings.autoAudio) {
-            var why = reason === 'pin'
-              ? '（' + label + '）是默认音轨，但本内核会跳过它去播别的轨'
-              : '（' + label + '）内核无法解码';
-            toast('音轨' + ordinal + why + '，且没有现成的外挂音轨，已静音。'
-              + '需要声音请到「音轨」菜单点这条轨道开始转换；也可以在设置中开启自动音轨处理', 9000);
-            return;
-          }
-          if (USE_STREAM_AUDIO) {
-            var probeCodec = (probeTracks && probeTracks[audioIdx]) ? String(probeTracks[audioIdx].codec || '').toUpperCase() : '';
-            // 只有「内核真解不了」的轨才走流式转码；能 copy 的继续走旧路，免得把 5.1 压成 2.0
-            if (probeCodec && isDeadCodec(probeCodec)) {
-              diag('stream-start', { idx: audioIdx, from: (art && art.currentTime) || 0 });
-              startStreamAudio(path, audioIdx, (art && art.currentTime) || 0);
-              return;
-            }
-          }
-          if (audioJob.video === normPath(path) && audioJob.ordinal === ordinal) return; // 这条已在转
-          audioJob.video = normPath(path);
-          audioJob.ordinal = ordinal;
-          updatePill(-1, 0);
-          // 内核本来就解得开的轨（AC-3 / E-AC-3 / PCM…）用 -c copy 抽进 mka：走 AAC 转码
-          // 会被 -ac 2 压成立体声，用户只是想换个语言听，不该顺手降质。真解不了的轨
-          // （DTS / TrueHD…）才必须转码。
-          // probeTracks 在探测失败/换片途中可能是 null，取 codec 前必须判空
-          var trackCodec = (probeTracks && probeTracks[audioIdx]) ? String(probeTracks[audioIdx].codec || '').toUpperCase() : '';
-          var copyAudio = !!trackCodec && !isDeadCodec(trackCodec);
-          invoke('transcode_audio_start', { videoPath: path, audioIndex: audioIdx, durationUs: durationUs || null, copyAudio: copyAudio }).then(function () {
-            // 同一条启动请求也可能晚回：只有这次启动的（片, 轨道）还占着记账位才算数，
-            // 否则会给已经换掉的轨道弹一条「正在转换」。
-            if (audioJob.video === normPath(path) && audioJob.ordinal === ordinal) {
-              // reason 为 undefined 是"多音轨里用户手动选了一条能直解的轨"，不是解码失败：
-              // 提示要说清楚是在提取，不能沿用"本内核无法解码"那套文案。
-              var why2 = reason === 'pin'
-                ? '（' + label + '）是默认音轨，但本内核会跳过它'
-                : (reason === 'dead' ? '（' + label + '）本内核无法解码' : '（' + label + '）');
-              toast('音轨' + ordinal + why2 + '，正在后台' + (copyAudio ? '提取为外挂音轨' : '转换为 AAC 外挂音轨'), 6000);
-            }
-          }).catch(function (e) {
-            // 换片 / 片内换轨之后，这次启动失败才回来：记账位已经属于别的任务，
-            // 在这里 clearAudioJob() 会把新任务的记账清掉，还会弹一条旧片的错误。
-            if (audioJob.video !== normPath(path) || audioJob.ordinal !== ordinal) return;
-            clearAudioJob();
-            toast('音轨转换未能启动：' + e, 8000);
-          });
-        }).catch(function () { });
-      }).catch(function () { });
-    }
-
-    // 外挂音轨接管音频时，用 WebAudio（gain=0）隔离 <video> 的音频输出。
-    // DTS / DTS-HD 这类编码 WebView2 自己能解核心音轨，不隔离就会和外挂 AAC 双声
-    // （实测潘神：video 的元素解码字节数持续增长，说明它确实在出声）。
-    // 只改音频管线，不动 video.volume / muted —— 音量图标和滑块仍是真实状态。
-    var audioSplitter = null;
-
-    function isolateVideoAudio() {
-      if (!art || !art.video) return;
-      // 支路已存在（上一部也是死编码音轨）：换文件时 releaseVideoAudio 会把增益
-      // 放回 1，这里必须重新压回 0，否则内核自己挑的那条可解码音轨会和外挂 AAC 双声。
-      if (audioSplitter) {
-        try { audioSplitter.gain.gain.value = 0; } catch (e) { }
-        try { if (audioSplitter.ctx.state === 'suspended') audioSplitter.ctx.resume().catch(function () { }); } catch (e) { }
-        return;
-      }
-      try {
-        var Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return;
-        var ctx = new Ctx();
-        var srcNode = ctx.createMediaElementSource(art.video);
-        var gain = ctx.createGain();
-        gain.gain.value = 0;
-        srcNode.connect(gain);
-        gain.connect(ctx.destination);
-        if (ctx.state === 'suspended') { ctx.resume().catch(function () { }); }
-        audioSplitter = { ctx: ctx, gain: gain };
-        diag('video-audio-isolated');
-      } catch (e) {
-        diag('video-audio-isolate-fail', { err: String(e) });
-      }
-    }
-
-    function releaseVideoAudio() {
-      if (!audioSplitter) return;
-      try { audioSplitter.gain.gain.value = 1; } catch (e) { }
-      // 上下文被系统挂起时增益放行也没声，顺手拉起来
-      try { if (audioSplitter.ctx.state === 'suspended') audioSplitter.ctx.resume().catch(function () { }); } catch (e) { }
-    }
-
-    // 挂载外挂音频（audio-track 插件用独立 Audio 元素跟视频同步；原音轨无声，不会打架）
-    function engageExternalAudio(path, mkaPath, ordinal, silent) {
-      stopStreamAudio();
-      diag('engage', { hasTrack: !!audioTrack, samePath: normPath(currentVideoPath) === normPath(path) });
-      if (!audioTrack || normPath(currentVideoPath) !== normPath(path)) return;
-      externalOrdinal = ordinal;
-      isolateVideoAudio();
-      var url = mediaUrl(mkaPath);
-      // 插件 update() 只在 e.url !== 内部缓存 n 时才真正设 src，而换片时
-      // resetExternalAudio() 会把 <audio> 的 src 清掉、插件的 n 却停在旧值。
-      // 于是重复打开同一个文件时 update 被短路，外挂音轨一直是空的 —— 表现为没声音。
-      // 所以这里以元素的实际 src 为准，不用插件的 diff 判断。
-      if (audioTrack.audio.src !== url) {
-        try {
-          audioTrack.audio.src = url;
-          audioTrack.audio.load();
-        } catch (e) { }
-      }
-      audioTrack.update({ url: url }); // 同步插件内部记录，后面 play 事件才认这条音轨
-      if (art && art.playing) {
-        try { audioTrack.audio.play().catch(function () { }); } catch (e) { }
-      }
-      diag('engaged');
-      refreshAudioMenu();
-      if (!silent) toast('音轨' + ordinal + ' 外挂音频已挂载');
-    }
-
-    function resetExternalAudio() {
-      stopStreamAudio();
-      releaseVideoAudio();
-      if (audioTrack) {
-        try {
-          audioTrack.audio.pause();
-          audioTrack.audio.removeAttribute('src');
-          audioTrack.audio.load();
-        } catch (e) { }
-      }
-      externalOrdinal = -1;
-      refreshAudioMenu();
-    }
-
-    // ---- 流式音轨（MSE）：从当前位置开始边转边播 ----
-    // 旧路径是「整条转成 (音轨N).mka 再挂载」：DTS / TrueHD 这类真解不了的轨，2 小时的
-    // 片子要等 2~3 分钟才出声。新路径把转码输出按 1 秒 fragment 切块 append 进 MSE：
-    // init + 首块实测 60~70 ms 就绪，之后转码一直远快于播放，缓冲只会越攒越多。
-    // 开关只是过渡期回退用，等流式在真机片源上验稳了删旧路径。
-    var USE_STREAM_AUDIO = true;
-    var streamAudio = null;
-    var STREAM_CHUNK_BYTES = 262144;   // 单次向后端要 256 KB（约 10 秒 192k 音频）
-    var STREAM_QUEUE_BYTES = 1048576;  // 前端本地攒到 1 MB 就再去要下一块
-    var STREAM_AHEAD_MAX = 120;        // 缓冲领先播放头超过这么多秒就停手（背压）
-    var STREAM_KEEP_BACK = 60;         // 播放头之前保留这么多秒供回拖，再往前回收
-    var STREAM_MIME = 'audio/mp4; codecs="mp4a.40.2"';
-    var streamSeekHandler = null;
-    var streamTrimTimer = null;   // 数据一次性到齐后没有 updateend 了，只能靠定时回收
-    var streamSeekPending = false;
-
-    var streamTick = 0;
-
-    // 前瞻窗口是否已满。MSE 侧领先播放头太多就停止消费本地队列，
-    // 本地队列满了后端就不再读 ffmpeg 的 stdout，转码进程自己阻塞。
-    function streamAheadFull(s) {
-      return (s.bufferedEnd - streamPlayhead()) > STREAM_AHEAD_MAX;
-    }
-
-    function streamPlayhead() {
-      var a = audioTrack && audioTrack.audio;
-      var t = a ? a.currentTime : 0;
-      // NaN 参与比较永远为 false：播放头算不出来时「领先太多要停手」会被判成「继续拉」，
-      // 一路把 MSE 配额拉爆。所以这里必须给出一个确定的数。
-      return (isFinite(t) && t > 0) ? t : 0;
-    }
-
-    // 回收播放头之前的老缓冲。
-    //
-    // 长片播到后面时 buffered 是从片头一路累积到播放头的（MediaSource 只进不出），
-    // 192k AAC 播两三个小时就是上百 MB，必然撞上 Chromium 的 SourceBuffer 配额。
-    // 每次 append 完把「播放头前 60 秒」以外的部分 remove 掉，占用就恒定为
-    // 回看 60 秒 + 前瞻 120 秒 ≈ 4 MB，播多久都不涨。
-    // 返回 true 表示刚发起 remove（它还会再触发一次 updateend，届时继续 append）。
-    function trimStreamBuffer() {
-      var s = streamAudio;
-      if (!s || !s.sb || s.stopped || s.sb.updating) return false;
-      if (!s.ms || s.ms.readyState !== 'open') return false; // ended 后 remove 会抛 InvalidStateError
-      var b = s.sb.buffered;
-      if (!b.length) return false;
-      var now = streamPlayhead();
-      if (!now) now = s.startSec;
-      var keepFrom = now - STREAM_KEEP_BACK;
-      var first = b.start(0);
-      if (keepFrom > first + 5) {
-        try {
-          s.sb.remove(first, keepFrom);
-          return true;
-        } catch (e) { diag('stream-trim-err', { err: String(e) }); }
-      }
-      return false;
-    }
-
-    // 停掉当前流并清空 <audio>。seeking / 换轨 / 换片 / 关页都走这里。
-    function stopStreamAudio() {
-      if (streamTrimTimer) { clearInterval(streamTrimTimer); streamTrimTimer = null; }
-      var s = streamAudio;
-      streamAudio = null;
-      if (s) {
-        s.stopped = true;
-        if (s.id) { try { invoke('audio_stream_stop', { id: s.id }); } catch (e) { } }
-        try { if (s.sb) s.sb.abort(); } catch (e) { }
-        try { if (s.ms && (s.ms.readyState === 'open' || s.ms.readyState === 'ended')) s.ms.endOfStream(); } catch (e) { }
-        try { URL.revokeObjectURL(s.url); } catch (e) { }
-      }
-      if (audioTrack) {
-        try {
-          audioTrack.audio.pause();
-          audioTrack.audio.removeAttribute('src');
-          audioTrack.audio.load();
-        } catch (e) { }
-      }
-    }
-
-    function streamAudioFailed(why) {
-      diag('stream-audio-fail', { why: String(why) });
-      stopStreamAudio();
-      externalOrdinal = -1;
-      refreshAudioMenu();
-      toast('音轨处理失败：' + why, 9000);
-    }
-
-    // 当前缓冲里有没有能直接播到这个位置（留 0.5 秒余量给解码）
-    function streamBufferedAt(t) {
-      var s = streamAudio;
-      if (!s || !s.sb) return false;
-      var b = s.sb.buffered;
-      for (var i = 0; i < b.length; i++) {
-        if (t >= b.start(i) && t + 0.5 < b.end(i)) return true;
-      }
-      return false;
-    }
-
-    function hookStreamSeek() {
-      if (!art) return;
-      if (streamSeekHandler) {
-        try { art.off('seek', streamSeekHandler); } catch (e) { }
-        try { art.off('video:seeking', streamSeekHandler); } catch (e) { }
-      }
-      streamSeekHandler = function () {
-        if (streamSeekPending) return;
-        streamSeekPending = true;
-        setTimeout(function () { streamSeekPending = false; streamAudioSeek(); }, 0);
-      };
-      // 直接改 video.currentTime 只产生原生事件，Artplayer 一定会转发 video:seeking；
-      // art.on('seek') 只在它自己的 seek 流程里发。两条都挂上，靠 pending 去重。
-      try { art.on('video:seeking', streamSeekHandler); } catch (e) { }
-      try { art.on('seek', streamSeekHandler); } catch (e) { }
-    }
-
-    // 拖进度条：落点已经缓冲了就交给浏览器；没有就让后端从新位置重转、MSE 整条重建。
-    function streamAudioSeek() {
-      var s = streamAudio;
-      if (!s || !art) return;
-      var t = art.currentTime || 0;
-      diag('stream-seek-check', { t: t, buffered: streamBufferedAt(t) });
-      if (streamBufferedAt(t)) return;
-      diag('stream-seek-restart', { from: s.startSec, to: t });
-      startStreamAudio(currentVideoPath, s.audioIdx, t);
-    }
-
-    // 启动一路流：起 MediaSource → 等 sourceopen → 起后端 ffmpeg → 循环拉块
-    function startStreamAudio(path, audioIdx, startSec) {
-      if (!audioTrack || !art) return;
-      if (normPath(currentVideoPath) !== normPath(path)) return;
-      diag('stream-open', { from: Math.round(startSec || 0), prev: !!streamAudio });
-      stopStreamAudio();
-      externalOrdinal = audioIdx + 1;
-      isolateVideoAudio();
-      hookStreamSeek();
-      var from = Math.max(0, startSec || 0);
-      var total = probeDurationUs ? (probeDurationUs / 1000000) : (art.duration || 0);
-      var ms = new MediaSource();
-      var url = URL.createObjectURL(ms);
-      var s = {
-        id: 0, audioIdx: audioIdx, startSec: from, total: total,
-        ms: ms, sb: null, url: url,
-        queue: [], queued: 0, pulling: false, appending: false,
-        eof: false, stopped: false, retries: 0, bufferedEnd: 0,
-        pendingSeek: (from > 0.5) ? from : null
-      };
-      streamAudio = s;
-      // 转码远快于播放：200 秒的片 4 秒就全部 append 完，之后不会再有 updateend，
-      // 光靠 append 回调永远回收不了旧缓冲。播放头每前进 60 秒才需要回收一次，
-      // 5 秒检查一遍就够了（192k 音频 5 秒才 120 KB）。
-      if (streamTrimTimer) clearInterval(streamTrimTimer);
-      streamTrimTimer = setInterval(function () {
-        if (!streamAudio) { clearInterval(streamTrimTimer); streamTrimTimer = null; return; }
-        appendStreamChunk();                                   // 窗口腾出来就继续喂本地队列
-        if ((streamTick++ % 5) === 0) trimStreamBuffer();       // 回收旧缓冲
-      }, 1000);
-      ms.addEventListener('sourceopen', function () {
-        if (streamAudio !== s || s.stopped) return;
-        // 同一个 MediaSource 的 sourceopen 会重复触发（实测 sb.remove() 之后会再来一次），
-        // 重复走 addSourceBuffer 会抛 NotSupportedError，被当成「内核不支持 MSE」整条杀掉。
-        if (s.sb) return;
-        try {
-          s.sb = ms.addSourceBuffer(STREAM_MIME);
-        } catch (e) {
-          streamAudioFailed('当前内核不支持 MSE 音频解码（' + STREAM_MIME + '）');
-          return;
-        }
-        s.sb.mode = 'segments';
-        // ffmpeg 用 -ss 定位后输出时间戳从 0 开始，所以媒体时间轴 0 要摆到视频的 from 处。
-        // 必须在第一次 appendBuffer 之前设，之后改会抛 InvalidStateError。
-        s.sb.timestampOffset = from;
-        // empty_moov 下 Chromium 把 duration 报成 Infinity（不是 NaN），
-        // 不手动设的话进度条和 seek 范围都不可用。
-        if (total > 0) { try { ms.duration = total; } catch (e) { } }
-        s.sb.addEventListener('updateend', onStreamUpdateEnd);
-        s.sb.addEventListener('error', function () { streamAudioFailed('SourceBuffer 报错'); });
-        invoke('audio_stream_start', { videoPath: path, audioIndex: audioIdx, startSecs: from }).then(function (info) {
-          if (streamAudio !== s || s.stopped) {
-            try { invoke('audio_stream_stop', { id: info.id }); } catch (e) { }
-            return;
-          }
-          s.id = info.id;
-          pullStreamChunk();
-        }).catch(function (e) {
-          streamAudioFailed('启动音频转码失败：' + e);
+      // 菜单顺序对齐 main：外挂字幕排在前面，内嵌轨排在后面。
+      // track-list 里外挂轨可能排在末尾，不能直接按 mpv 返回顺序渲染。
+      var extItems = [];
+      var embItems = [];
+      mpvSubList.forEach(function (t, index) {
+        var subOrdinal = index + 1;
+        var file = String(t['external-filename'] || '');
+        var external = !!file;
+        var label = external ? pathName(file) : (t.title || t.lang || ('字幕' + subOrdinal));
+        var item = {
+          id: 'mpv:' + t.id,
+          kind: 'mpv',
+          sid: t.id,
+          name: external ? label : ('内嵌 ' + label),
+          external: external,
+          path: file,
+          codec: String(t.codec || ''),
+          codecLabel: mpvSubCodecLabel(t.codec),
+          bitmap: mpvSubIsImageCodec(t.codec),
+          default: !!t.default,
+          selected: !!t.selected,
+        };
+        if (external) extItems.push(item); else embItems.push(item);
+      });
+      droppedSubs.forEach(function (f) {
+        var key = normPath(f);
+        if (loadedExt[key]) return;
+        var dup = extItems.some(function (s) { return s.path && normPath(s.path) === key; }) ||
+                  embItems.some(function (s) { return s.path && normPath(s.path) === key; });
+        if (dup) return;
+        var ext = String(f).split('.').pop().toLowerCase();
+        extItems.push({
+          id: 'mpvfile:' + f, kind: 'mpvFile', name: pathName(f), path: f, dropped: true,
+          type: ext === 'ass' || ext === 'ssa' ? 'ass' : (ext === 'vtt' ? 'vtt' : 'srt'),
         });
       });
-      try {
-        audioTrack.audio.src = url;
-        audioTrack.update({ url: url }); // 同步插件内部记录，它后面才会认这条音轨
-      } catch (e) {
-        streamAudioFailed('挂载音频元素失败：' + e);
+      subItems = extItems.concat(embItems);
+
+      // 高亮：mpv 的 selected 是唯一真相。刚点了尚未进 track-list 的外挂文件时，
+      // mountedSubId 会先停在 'mpvfile:...'，等 track-list 刷新后迁到新 sid 上。
+      var selSub = null;
+      for (var i = 0; i < mpvSubList.length; i++) {
+        if (mpvSubList[i].selected) { selSub = mpvSubList[i]; break; }
       }
+      if (selSub) {
+        mountedSubId = 'mpv:' + selSub.id;
+      } else if (mountedSubId && mountedSubId.indexOf('mpv:') === 0) {
+        mountedSubId = '';
+      } else if (mountedSubId && mountedSubId.indexOf('mpvFile:') === 0) {
+        var want = normPath(mountedSubId.slice('mpvFile:'.length));
+        if (loadedExt[want]) mountedSubId = 'mpv:' + loadedExt[want];
+      }
+
+      /* 自动挂字幕：mpv 的 sid=auto 会先按容器 default 自行选中（例如内嵌 PGS），
+       * 不能因为 selSub 非空就以为已经符合 main 的优先级。没被用户接管时，以
+       * main 的优先级（外挂 > 文本 default > 位图 default > 唯一文本 > 位图兜底）
+       * 为准；mpv 先选错就改选，没有符合项却自选了就关掉。只在本函数里做，
+       * 靠 mpvMenuSig 去重，同一结果不会反复下发。 */
+      if (!subtitleAutoSuppressed && !subtitleManual && mpvSubList.length) {
+        var auto = pickAutoSubtitle(mpvSubList);
+        var selId = selSub ? selSub.id : '';
+        if (auto && auto.id != null) {
+          if (String(auto.id) !== String(selId)) {
+            mountedSubId = 'mpv:' + auto.id;
+            var mb = window.DesktopMpv;
+            if (mb && typeof mb.setSid === 'function') mb.setSid(auto.id);
+          }
+        } else if (selSub) {
+          mountedSubId = '';
+          var mb = window.DesktopMpv;
+          if (mb && typeof mb.setSid === 'function') mb.setSid(null);
+        }
+      }
+      refreshAudioMenu();
+      refreshSubtitleMenu();
+      updateAudioInfo();
+      // 选中轨可能从文本换成位图（或反过来）：sub-pos 两套语义，样式按新类型重推。
+      // 非强制：值没变时 bridge 内部不会真的 invoke。
+      pushMpvSubtitleStyle(false);
     }
 
-    // 调试探针：真机验证时从 CDP 直接读流状态（没有 UI 用途，也不影响正常播放）
-    window.__bplayerStream = function () {
-      var s = streamAudio;
-      if (!s) return null;
-      var b = s.sb ? s.sb.buffered : null;
-      var ranges = [];
-      if (b) { for (var i = 0; i < b.length; i++) ranges.push([b.start(i), b.end(i)]); }
-      var a = audioTrack ? audioTrack.audio : null;
-      return {
-        id: s.id, startSec: s.startSec, eof: s.eof, stopped: s.stopped,
-        queued: s.queued, queueLen: s.queue.length, appending: s.appending, pulling: s.pulling,
-        buffered: ranges, bufferedEnd: s.bufferedEnd,
-        audioCurrentTime: a ? a.currentTime : null,
-        audioDuration: a ? (isFinite(a.duration) ? a.duration : String(a.duration)) : null,
-        audioPaused: a ? a.paused : null,
-        decodedBytes: a ? (a.webkitAudioDecodedByteCount || 0) : null,
-        readyState: a ? a.readyState : null,
-        volume: a ? a.volume : null,
-        muted: a ? a.muted : null,
-        paused: a ? a.paused : null,
-        src: a ? String(a.src || '').slice(0, 32) : null
-      };
-    };
-    function pullStreamChunk() {
-      var s = streamAudio;
-      if (!s || s.stopped || s.eof || s.pulling || !s.id) return;
-      s.pulling = true;
-      invoke('audio_stream_read', { id: s.id, maxBytes: STREAM_CHUNK_BYTES }).then(function (buf) {
-        s.pulling = false;
-        if (streamAudio !== s || s.stopped) return;
-        s.retries = 0;
-        var bytes = null;
-        try {
-          bytes = (buf instanceof ArrayBuffer) ? new Uint8Array(buf)
-            : (buf && buf.buffer ? new Uint8Array(buf.buffer) : new Uint8Array(buf));
-        } catch (e) { bytes = null; }
-        if (!bytes || !bytes.length) {
-          // 后端返回空数组 = 整条音轨已经转完
-          s.eof = true;
-          if (!s.queue.length && s.ms.readyState === 'open') {
-            try { s.ms.endOfStream(); } catch (e) { }
-          }
+    /** mpv 读文件头 -> track-list 完整之间有几百毫秒到几秒的空窗：多拍几次兜底。
+     *  property-change 事件一般会先到，这里只防「事件丢了 + 首次读取太早」。 */
+    function scheduleMpvMenuRetry() {
+      var want = normPath(currentVideoPath);
+      [300, 800, 1600, 2800].forEach(function (ms) {
+        setTimeout(function () {
+          if (!mpvMode) return;
+          if (!currentVideoPath || normPath(currentVideoPath) !== want) return;
+          refreshMpvMenus();
+        }, ms);
+      });
+    }
+
+    /** mpv 切音轨：aid = null = 关闭所有音轨（mpv 写 "no"）。 */
+    function switchMpvAudio(id) {
+      $('audioPanel').hidden = true;
+      var mpv = window.DesktopMpv;
+      if (!mpv || typeof mpv.setAid !== 'function') return;
+      mpv.setAid(id === null || id === undefined ? null : id);
+      // selected 要等下一拍 track-list 推送才回来：先刷一次信息卡，事件回来再对齐
+      updateAudioInfo();
+      setTimeout(function () { if (mpvMode) refreshMpvMenus(); }, 350);
+    }
+
+    /** 信息卡的音轨数 / 当前音轨名（跟着 mpv 的 track-list 走）。 */
+    function updateAudioInfo() {
+      var countEl = $('infoAudio');
+      var nameEl = $('infoAudioName');
+      if (!countEl || !nameEl) return;
+      if (mpvMode) {
+        var n = mpvAudioList.length;
+        countEl.textContent = n ? n + ' 条' : '—';
+        var sel = mpvAudioSelected();
+        if (!sel) {
+          // 有轨但一条都没选中 = 用户在菜单里点了「关闭所有音轨」
+          nameEl.textContent = n ? '已关闭' : '—';
           return;
         }
-        s.queue.push(bytes);
-        s.queued += bytes.length;
-        appendStreamChunk();
-        if (s.queued < STREAM_QUEUE_BYTES && !streamAheadFull(s)) pullStreamChunk();
-      }).catch(function (e) {
-        s.pulling = false;
-        if (streamAudio !== s || s.stopped) return;
-        s.retries++;
-        // 转码刚起时后端可能还在探测，短暂没数据会超时；重试几次再判死
-        if (s.retries > 4) { streamAudioFailed('读取转码输出失败：' + e); return; }
-        setTimeout(function () { pullStreamChunk(); }, 300 * s.retries);
-      });
-    }
-
-    function appendStreamChunk() {
-      var s = streamAudio;
-      if (!s || !s.sb || s.stopped || s.appending || !s.queue.length || s.sb.updating) return;
-      if (!s.eof && streamAheadFull(s)) return; // 窗口满了就先攒着，等播放把位置腾出来
-      var chunk = s.queue.shift();
-      s.queued -= chunk.length;
-      s.appending = true;
-      try {
-        s.sb.appendBuffer(chunk);
-      } catch (e) {
-        s.appending = false;
-        s.queue.unshift(chunk);
-        s.queued += chunk.length;
-        if (e && e.name === 'QuotaExceededError') { evictStreamBuffer(); return; }
-        streamAudioFailed('写入 MSE 失败：' + (e && e.name ? e.name : e));
-      }
-    }
-
-    function evictStreamBuffer() {
-      var s = streamAudio;
-      if (!s || !s.sb) return;
-      if (trimStreamBuffer()) { setTimeout(appendStreamChunk, 200); return; }
-      // 播放头前后都没有可回收的数据还爆配额 = 这条 MediaSource 已经不可恢复。
-      // 与其弹一句用户没法处理的错误，不如从当前位置换一条新的流接着播。
-      diag('stream-quota-rebuild', { playhead: streamPlayhead(), start: s.startSec });
-      startStreamAudio(currentVideoPath, s.audioIdx, Math.max(0, (streamPlayhead() || s.startSec) - 1));
-    }
-
-    function onStreamUpdateEnd() {
-      var s = streamAudio;
-      if (!s || !s.sb) return;
-      s.appending = false;
-      var b = s.sb.buffered;
-      if (b.length) s.bufferedEnd = b.end(b.length - 1);
-      if (trimStreamBuffer()) return; // 刚发起 remove，等它自己的 updateend 回来再继续
-      // 拖到还没缓冲的位置时浏览器只把 currentTime 夹到缓冲末尾、seeked 永远不来，
-      // 数据补上后它也不会自动跳过去 —— 目标位置得自己记着补一次
-      if (s.pendingSeek != null && s.bufferedEnd > s.pendingSeek + 0.3) {
-        var t = s.pendingSeek;
-        s.pendingSeek = null;
-        try { if (audioTrack) audioTrack.audio.currentTime = t; } catch (e) { }
-      }
-      appendStreamChunk();
-      if (s.eof && !s.queue.length && s.ms.readyState === 'open') {
-        try { s.ms.endOfStream(); } catch (e) { }
+        var idx = mpvAudioList.indexOf(sel);
+        var label = sel.title || sel.lang || ('音轨' + (idx + 1));
+        var codec = mpvCodecLabel(sel.codec);
+        nameEl.textContent = label + (codec ? ' · ' + codec : '');
         return;
       }
-      maybePull();
     }
 
-    function maybePull() {
-      var s = streamAudio;
-      if (!s || s.stopped || s.eof || s.pulling) return;
-      var ahead = s.bufferedEnd - streamPlayhead();
-      // 背压：缓冲已经领先播放头太多就停手。后端队列攒满后 ffmpeg 写管道会被阻塞，
-      // 连带省 CPU —— 不这么做，2 小时的片子会在 2 分钟内把几百 MB 全推进内存。
-      if (ahead > STREAM_AHEAD_MAX) { setTimeout(maybePull, 1000); return; }
-      if (s.queued >= STREAM_QUEUE_BYTES) { appendStreamChunk(); return; }
-      pullStreamChunk();
+    /** 挂 mpv 字幕轨（菜单点选 / 拖入外挂字幕都走这里）。 */
+    function mountMpvSubtitle(s, silent) {
+      var mpv = window.DesktopMpv;
+      if (!mpv || !currentVideoPath || !s) return;
+      $('subtitlePanel').hidden = true;
+      if (typeof mpv.setSubVisible === 'function') mpv.setSubVisible(true);
+      if (s.kind === 'mpv') {
+        // 已经在 track-list 里（内嵌轨 / fuzzy 已拉起的外挂轨）：直接切 sid
+        if (typeof mpv.setSid === 'function') mpv.setSid(s.sid);
+        mountedSubId = s.id;
+        diag('mpv-sub-sid', { sid: s.sid });
+      } else {
+        // mpv 还没拉起的磁盘文件：sub-add 并立即选中
+        if (typeof mpv.addSub === 'function') mpv.addSub(s.path, true);
+        mountedSubId = s.id;
+        diag('mpv-sub-add', { tail: String(s.path).slice(-28) });
+      }
+      refreshSubtitleMenu();
+      pushMpvSubtitleStyle(true); // 文本 ↔ 位图切换：sub-pos 要按新类型重推
+      setTimeout(function () { if (mpvMode) refreshMpvMenus(); }, 400);
+      if (!silent) toast('已挂载字幕：' + clipName(s.name));
     }
 
-    // 整片 AAC 缓存路径（同名 + " (AAC).mkv"）：用于命中已有缓存，未命中则走外挂音轨
-    function fullAacPath(p) { return String(p).replace(/\.(mkv|mp4|webm)$/i, ' (AAC).$1'); }
-
-    // 换到 (AAC).mkv 整片缓存版：保留播放进度；弹幕/标题仍按原文件
-    function switchToAudioCache(path, cachePath, size, silent) {
-      if (!art || normPath(currentVideoPath) !== normPath(path)) return;
-      resetExternalAudio();
-      fullCacheActive = true;
-      refreshAudioMenu();
-      var t = art.currentTime || 0;
-      art.url = mediaUrl(cachePath);
-      art.once('video:canplay', function () {
-        try { if (t > 0.3) art.currentTime = t; } catch (e) { }
-        try { art.play(); } catch (e) { }
-      });
-      if (size) $('infoSize').textContent = fmtBytes(size);
-      if (!silent) toast('已切换到 AAC 整片缓存版（播放进度保留）');
+    /** 换片后按 mpv 的 track-list 重建字幕/音轨菜单。
+     *  track-list 要等 mpv 读完文件头才完整，所以先立即刷一次，再补几次重试兜底；
+     *  之后 track-list 的 property-change 还会经 onTracks 回调再刷。 */
+    function refreshTracks() {
+      mpvMenuSig = '';
+      refreshMpvMenus();
+      updateAudioInfo();
+      scheduleMpvMenuRetry();
     }
 
-    // ---- 音轨菜单（有死编码轨、或内核会选错轨时出现；能看到挂载状态/手动重试） ----
+    // ---- 音轨菜单（数据源 = mpv track-list；点击 = setAid；关闭 = setAid(null)） ----
     function refreshAudioMenu() {
       var btn = $('btnAudioEntry');
       var panel = $('audioPanel');
-      // probeFailed 时 probeTracks 是空的，needsAudioEntry 必然 false —— 但入口不能跟着消失：
-      // 音轨信息读失败正是用户最需要「重试」入口的时候。判据里单独放一个 probeFailed。
-      if (fullCacheActive || (!needsAudioEntry(probeTracks) && !probeFailed)) {
+      if (!mpvAudioList.length) {
         btn.hidden = true;
         panel.hidden = true;
         return;
@@ -2920,110 +3038,31 @@
       btn.hidden = false;
       var list = $('audioTrackList');
       list.innerHTML = '';
-      if (probeFailed) {
-        // 不假装有轨道：只给一行可点的「重试」，探测失败多半是共享盘断连/命令超时
-        $('audioTrackCount').textContent = '读取失败';
-        var retry = document.createElement('div');
-        retry.className = 'track-item';
-        var rn = document.createElement('span');
-        rn.className = 't-name';
-        rn.textContent = '音轨信息读取失败，点这里重试';
-        retry.appendChild(rn);
-        retry.addEventListener('click', function () {
-          $('audioPanel').hidden = true;
-          handleAudioCodecs(currentVideoPath, pathName(currentVideoPath));
-        });
-        list.appendChild(retry);
-        return;
-      }
-      $('audioTrackCount').textContent = probeTracks.length + ' 条';
-      probeTracks.forEach(function (t, i) {
-        var ordinal = i + 1;
+      $('audioTrackCount').textContent = mpvAudioList.length + ' 条';
+      var sel = mpvAudioSelected();
+      // 关闭所有音轨（mpv 的 aid=no）：视频照播、不出声
+      var off = document.createElement('div');
+      off.className = 'track-item' + (sel ? '' : ' current');
+      var offName = document.createElement('span');
+      offName.className = 't-name';
+      offName.textContent = '关闭所有音轨';
+      off.appendChild(offName);
+      off.addEventListener('click', function () { switchMpvAudio(null); });
+      list.appendChild(off);
+      mpvAudioList.forEach(function (t, i) {
         var item = document.createElement('div');
-        item.className = 'track-item' + (externalOrdinal === ordinal ? ' current' : '');
+        item.className = 'track-item' + (t.selected ? ' current' : '');
         var main = document.createElement('span');
         main.className = 't-name';
-        main.textContent = '音轨' + ordinal + (t.default ? '（默认）' : '');
+        main.textContent = (t.title || t.lang || ('音轨' + (i + 1))) + (t.default ? '（默认）' : '');
         item.appendChild(main);
         var meta = document.createElement('span');
         meta.className = 't-meta';
-        meta.textContent = [codecName(String(t.codec || '').toUpperCase()), t.lang].filter(Boolean).join(' · ');
+        meta.textContent = [mpvCodecLabel(t.codec), t.lang].filter(Boolean).join(' · ');
         item.appendChild(meta);
-        item.addEventListener('click', function () { switchAudioTrack(i); });
+        item.addEventListener('click', function () { switchMpvAudio(t.id); });
         list.appendChild(item);
       });
-    }
-
-    function switchAudioTrack(i) {
-      if (fullCacheActive || !needsAudioEntry(probeTracks) || !probeTracks[i] || !currentVideoPath) return;
-      $('audioPanel').hidden = true;
-      // 已选中但底层 audio 其实没有 src（换片时被清空）时不能直接 return，
-      // 否则用户点这条音轨也救不回来，只能听着静音。
-      if (externalOrdinal === i + 1 && audioTrack && audioTrack.audio.getAttribute('src')) return;
-      var t = probeTracks[i];
-      var label = codecName(String(t.codec || '').toUpperCase()) || '未知编码';
-      ensureAudioTrack(currentVideoPath, probeDurationUs, i, label, true); // 手动点选：总是允许转码
-    }
-
-    // ---- 字幕：外挂扫描 + 内嵌抽取（artplayer 原生 srt/ass→VTT 管线，asset 协议带 CORS） ----
-    function subSrtPath(p, ordinal) {
-      return String(p).replace(/\.mkv$/i, ' (字幕' + ordinal + ').srt');
-    }
-
-    // 编码探测：严格 UTF-8 解不过就当 GBK（常见中文 srt 是 GBK）
-    function detectEncoding(path) {
-      return invoke('read_bytes', { path: path }).then(function (b64) {
-        var bin = atob(b64);
-        var bytes = new Uint8Array(bin.length);
-        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        try { new TextDecoder('utf-8', { fatal: true }).decode(bytes); return 'utf-8'; }
-        catch (e) { return 'gbk'; }
-      }).catch(function () { return null; });
-    }
-
-    function buildSubtitleMenu(path, tracks, token) {
-      invoke('scan_subtitles', { videoPath: path }).then(function (exts) {
-        if (token !== probeToken) return;
-        subItems = [];
-        (exts || []).forEach(function (f) {
-          var ext = f.name.split('.').pop().toLowerCase();
-          subItems.push({
-            id: 'ext:' + f.path,
-            kind: 'ext',
-            name: f.name,
-            path: f.path,
-            type: ext === 'ass' || ext === 'ssa' ? 'ass' : (ext === 'vtt' ? 'vtt' : 'srt'),
-          });
-        });
-        var subOrdinal = 0;
-        (tracks || []).forEach(function (t) {
-          if (t.kind !== 'subtitle') return;
-          subOrdinal++;
-          var c = String(t.codec || '').toUpperCase();
-          var label = t.name || t.lang || ('字幕' + subOrdinal);
-          if (c.indexOf('S_TEXT') === 0) {
-            subItems.push({ id: 'emb:' + subOrdinal, kind: 'embedded', ordinal: subOrdinal, track: t.number, name: '内嵌 ' + label, codecLabel: codecName(c), type: 'srt', default: !!t.default });
-          } else if (c.indexOf('S_HDMV/PGS') === 0 && t.number) {
-            // PGS 位图字幕：内核画不出来，由 Rust 解出位图、前端覆盖层显示（不转码、不落盘）
-            subItems.push({ id: 'pgs:' + subOrdinal, kind: 'bitmap', ordinal: subOrdinal, track: t.number, name: '内嵌 ' + label, codecLabel: 'PGS', default: !!t.default });
-          } else {
-            // VobSub 等其他图形字幕：libpgs 只吃 PGS，这里仍标不支持
-            subItems.push({ id: 'pgs:' + subOrdinal, kind: 'bitmap', name: '内嵌 ' + label + '（' + codecName(c) + ' 图形字幕，不支持）', disabled: true });
-          }
-        });
-        // 拖进来的字幕文件：不在视频同目录，模拟不了"同名扫描"，单独追加
-        droppedSubs.forEach(function (f) {
-          var exists = subItems.some(function (s) { return s.kind === 'ext' && normPath(s.path) === normPath(f); });
-          if (exists) return;
-          var ext = String(f).split('.').pop().toLowerCase();
-          subItems.push({
-            id: 'ext:' + f, kind: 'ext', name: pathName(f), path: f,
-            type: ext === 'ass' || ext === 'ssa' ? 'ass' : (ext === 'vtt' ? 'vtt' : 'srt'), dropped: true,
-          });
-        });
-        refreshSubtitleMenu();
-        if (!mountedSubId) autoMountSubtitle();
-      }).catch(function () { });
     }
 
     function refreshSubtitleMenu() {
@@ -3048,16 +3087,6 @@
       list.appendChild(off);
       subItems.forEach(function (s) {
         var item = document.createElement('div');
-        if (s.disabled) {
-          item.className = 'track-item disabled';
-          var dn = document.createElement('span');
-          dn.className = 't-name';
-          dn.textContent = s.name;
-          dn.title = s.name;
-          item.appendChild(dn);
-          list.appendChild(item);
-          return;
-        }
         item.className = 'track-item' + (mountedSubId === s.id ? ' current' : '');
         var main = document.createElement('span');
         main.className = 't-name';
@@ -3067,439 +3096,57 @@
         var meta = document.createElement('span');
         meta.className = 't-meta';
         var bits = [];
-        if (s.kind === 'ext') bits.push('外挂');
-        if (s.kind === 'bitmap') bits.push('位图'); // 内嵌轨的 name 里已经带「内嵌」前缀
+        // mpv 条目的 codecLabel 只写类型（SRT/PGS 位图…），外挂/位图标记单独拼，
+        // 避免出现「外挂 · 外挂 SRT」这种重复。
+        if (s.external || s.kind === 'mpvFile') bits.push('外挂');
+        if (s.bitmap) bits.push('位图');
         if (s.codecLabel) bits.push(s.codecLabel);
         else if (s.type) bits.push(s.type.toUpperCase());
         meta.textContent = bits.join(' · ');
         item.appendChild(meta);
-        // 用户在菜单里点选 = 手动选择（位图轨也算）：从此自动挂载不许再覆盖这条
-        item.addEventListener('click', function () { markSubtitleManual(); mountSubtitle(s, false); });
+        item.addEventListener('click', function () {
+          // 用户亲手点选字幕 = 手动接管；此后 track-list 重刷或 addSub 生效前的空窗
+          // 都不能让自动逻辑再挑另一条轨来覆盖。
+          subtitleManual = true;
+          mountMpvSubtitle(s, false);
+        });
         list.appendChild(item);
       });
     }
 
-    // 用户亲手选了一条字幕（菜单点选 / 拖入文件）：置令牌并推进选择代际。
-    // 令牌挡的是"以后别再自动挂"，代际挡的是"之前发起的异步结果别再回来"。
-    function markSubtitleManual() {
-      subtitleManual = true;
-      subPickSeq++;
-    }
-    // 用户当前的选择变了（改选 / 关闭）但没表达"我要手动"：只推进代际，不置令牌
-    function bumpSubPick() { subPickSeq++; }
-
-    function mountSubtitle(s, silent) {
-      if (s.disabled || !currentVideoPath) return;
-      $('subtitlePanel').hidden = true;
-      // 发起时的选择代际：外挂转 SRT / 内嵌抽取都是异步的，回来时若用户已经改选或关闭，
-      // 这份结果就不再属于"用户当前选择"，必须丢弃（与下面的 path 归属校验并存）。
-      var wantPick = subPickSeq;
-      if (s.kind === 'bitmap') { mountPgsSubtitle(s, silent); return; }
-      unmountPgs(); // 从位图字幕切到文本字幕：收起图像层
-      if (s.kind === 'ext') {
-        // 外挂字幕全部先转成干净的 SRT 文本再挂：
-        // Artplayer 内置的 assToVtt 生成的 VTT 不合法（WEBVTT 后无换行、序号和时间轴挤在一行），
-        // 结果是「菜单显示已挂载、画面一个字都没有」；它又是 innerHTML + escape 渲染，
-        // <font> / <i> 这些标签会被转义成原文显示。交给后端统一转换 + 剥标签，
-        // 编码 / GBK / 样式标签一并处理掉。
-        var extWant = normPath(currentVideoPath); // 发起时捕获，回调里不能再读当前值
-        invoke('subtitle_to_srt_text', { path: s.path }).then(function (srt) {
-          if (normPath(currentVideoPath) !== extWant) return; // 已经换片，丢弃
-          if (wantPick !== subPickSeq) return; // 用户已改选/关闭，这份结果作废
-          mountSubtitleText(srt, { id: s.id, name: s.name }, silent);
-        }).catch(function (e) {
-          if (normPath(currentVideoPath) !== extWant) return;
-          if (wantPick !== subPickSeq) return;
-          toast('字幕加载失败：' + e, 6000);
-        });
-        return;
-      }
-      // 内嵌：整条链走内存，不产生缓存文件
-      subJob.video = currentVideoPath;
-      subJob.index = s.ordinal - 1;
-      subJob.item = s;
-      // 这次抽取属于哪个"用户选择代际"：ffmpeg 后台跑完（done 事件）时用户可能已经改选，
-      // done 回调靠这个号判断结果还算不算数。
-      subJob.pick = wantPick;
-      // 只请求用户点的这一条。后端对稀疏抽不出的轨只把 pending[0] 交给 ffmpeg
-      // （ffmpeg 写 pipe:1，一次只能跑一条），批量请求时点「英文」拿回的可能
-      // 就是第一条轨（如「简体」）的文本，前端却按点击项挂载 —— 字幕语言错配；
-      // 而稀疏路径本来就是毫秒级，多请求的轨前端也只用得到 hit 那一条，没有预取价值。
-      var batch = [{ index: s.ordinal - 1, track: s.track, ass: s.codecLabel === 'ASS' }];
-      var embedWant = normPath(currentVideoPath); // 发起时捕获，回调里读当前值等于没校验
-      invoke('extract_subtitle_text', { videoPath: currentVideoPath, subs: batch, durationUs: probeDurationUs || null }).then(function (got) {
-        if (normPath(currentVideoPath) !== embedWant) return; // 已经换片，整个结果作废
-        if (wantPick !== subPickSeq) return; // 用户已改选/关闭，这份抽取结果不属于当前选择
-        var hit = (got || []).filter(function (x) { return x.index === s.ordinal - 1; })[0];
-        if (hit) {
-          clearSubJob(); // 稀疏直接抽出来了，没有后台任务要等
-          mountSubtitleText(hit.text, s, silent);
-        } else {
-          // 稀疏抽不出来：ffmpeg 管道后台跑，完成事件里带回文本。
-          // subJob 要留着，done 事件靠它认领。
-          toast('正在后台抽取内嵌字幕，完成后自动挂载', 7000);
-        }
-      }).catch(function (e) {
-        if (normPath(currentVideoPath) !== embedWant) return;
-        if (wantPick !== subPickSeq) return;
-        clearSubJob();
-        toast('字幕抽取未能启动：' + e, 8000);
-      });
-    }
-
-    // 当前生效的字幕 blob（'' = 没有）。换字幕是**原子**的：新 blob 建好先交给 switch()，
-    // 载入成功并确认归属后才 revoke 旧的；失败只释放新的，屏幕上那条字幕不受影响。
-    // 旧写法是「先 revoke 旧的再 switch」：新字幕一旦加载失败，旧 blob 已经废了，
-    // 画面上一片空白，lastSubBlobUrl 还留着一个已释放的 url。
-    var lastSubBlobUrl = '';
-    // 正在 switch、还没被认领的那条。和 lastSubBlobUrl 分开记账：换字幕期间用户又点了一次，
-    // 只能作废「正在尝试的」这条，绝不能碰屏幕上正在播的那条。
-    var switchingSubBlobUrl = '';
-    // 归属已经变了：这条 blob 再也挂不到任何人身上，立刻释放，别留到下次换片才回收
-    function dropStaleSubBlob(url) {
-      try { URL.revokeObjectURL(url); } catch (e) { }
-      if (lastSubBlobUrl === url) lastSubBlobUrl = '';
-      if (switchingSubBlobUrl === url) switchingSubBlobUrl = '';
-    }
-    // opts.keepSource：改延时重建同一条轨时用。原文已经在 subSourceText 里，
-    //   不能拿「已经位移过的入参」再把原文覆盖掉，否则每拖一次延时就叠加一次位移。
-    // opts.noName：重建时不把 name 传给 Artplayer。带 name 它会弹一条
-    //   「切换字幕：xxx」的 notice —— 用户只是改了延时，并没有换字幕。
-    function mountSubtitleText(text, s, silent, opts) {
-      if (!art) return;
-      var o = opts || {};
-      if (!o.keepSource) {
-        subSourceText = text == null ? '' : String(text);
-        subSourceItem = s || null;
-      }
-      // 发起时记下归属：建 blob 和 switch 都是异步的（外挂字幕转换要几百毫秒），
-      // 中途换片回调照样会跑，不校验就会把上一部的字幕记成当前这部已挂载。
-      var wantPath = normPath(currentVideoPath);
-      var url;
-      try {
-        // 延时在文本层位移后再交出去：Artplayer 只认 blob（内部 fetch→srtToVtt），
-        // 前端拿不到 cue 对象，只能在文本时间轴上做。
-        url = URL.createObjectURL(new Blob([shiftSrtTimes(subSourceText, subDelayMs)], { type: 'text/plain;charset=utf-8' }));
-      } catch (e) {
-        toast('字幕加载失败：' + e, 6000);
-        return;
-      }
-      // 上一次还卡在 switch 里的尝试作废（只作废「正在尝试的」那条，不碰屏幕上正在播的）
-      if (switchingSubBlobUrl && switchingSubBlobUrl !== url) {
-        try { URL.revokeObjectURL(switchingSubBlobUrl); } catch (e) { }
-        switchingSubBlobUrl = '';
-      }
-      switchingSubBlobUrl = url;
-      var switchOpt = { type: 'srt', encoding: 'utf-8' };
-      if (!o.noName && s && s.name) switchOpt.name = s.name;
-      art.subtitle.switch(url, switchOpt).then(function () {
-        if (normPath(currentVideoPath) !== wantPath) { dropStaleSubBlob(url); return; }
-        // 交换点：到这里新轨已经载入成功，旧的才退役。顺序反了就会出现「失败的换字幕
-        // 把当前字幕一起清掉」——手机版也是先建新轨、校验有内容，最后才交换。
-        if (switchingSubBlobUrl === url) switchingSubBlobUrl = '';
-        var prev = lastSubBlobUrl;
-        lastSubBlobUrl = url;
-        mountedSubId = s.id;
-        art.subtitle.style({ display: 'block' });
-        refreshSubtitleMenu();
-        if (prev && prev !== url) { try { URL.revokeObjectURL(prev); } catch (e) { } }
-        if (!silent) toast('已挂载字幕：' + clipName(s.name));
-      }).catch(function (e) {
-        // 失败只清理这次的新轨：旧字幕还在播，lastSubBlobUrl 保持旧值
-        dropStaleSubBlob(url);
-        // 换片导致的失败不是用户的错，别在新片上弹一条莫名其妙的报错
-        if (normPath(currentVideoPath) !== wantPath) return;
-        toast('字幕加载失败：' + e, 6000);
-      });
-    }
-
-    function mountSubtitleUrl(url, s, silent) {
-      if (!art) return;
-      // 和 mountSubtitleText 同理：编码探测 + switch 期间换了片，回调不能再认这条字幕
-      var wantPath = normPath(currentVideoPath);
-      var opt = { name: s.name, type: s.type };
-      var encPromise = s.encoding
-        ? Promise.resolve(s.encoding)
-        : (s.kind === 'ext' ? detectEncoding(s.path) : Promise.resolve('utf-8'));
-      encPromise.then(function (enc) {
-        if (normPath(currentVideoPath) !== wantPath) { try { URL.revokeObjectURL(url); } catch (e) { } return; }
-        if (enc) { s.encoding = enc; opt.encoding = enc; }
-        return art.subtitle.switch(url, opt);
-      }).then(function () {
-        if (normPath(currentVideoPath) !== wantPath) { try { URL.revokeObjectURL(url); } catch (e) { } return; }
-        mountedSubId = s.id;
-        art.subtitle.style({ display: 'block' });
-        refreshSubtitleMenu();
-        if (!silent) toast('已挂载字幕：' + clipName(s.name));
-      }).catch(function (e) {
-        if (normPath(currentVideoPath) !== wantPath) {
-          try { URL.revokeObjectURL(url); } catch (e2) { }
-          return;
-        }
-        toast('字幕加载失败：' + e, 6000);
-      });
-    }
-
-    // 拖入的字幕文件：登记进菜单（同一路径只登记一次），返回菜单条目供立即挂载
+    // 拖入的字幕文件：登记进菜单（同一路径只登记一次），返回菜单条目供立即挂载。
+    // mpv 还没拉起的文件点选时走 sub-add；已被 --sub-auto=fuzzy 拉起的外挂轨会在
+    // refreshMpvMenus 里复用同路径的轨，绝不能再沿路径 addSub 一遍（会多出同名轨）。
     function addDroppedSubtitle(p) {
       if (!p) return null;
-      // 用户亲手把字幕拖进来 = 手动选择：从此自动挂载不许再覆盖它
-      markSubtitleManual();
+      subtitleManual = true;  // 拖入文件同样是用户亲手选择
       var np = normPath(p);
       var dup = droppedSubs.some(function (f) { return normPath(f) === np; });
       if (!dup) droppedSubs.push(p);
+      mpvMenuSig = '';
+      refreshMpvMenus();
       var hit = null;
-      subItems.forEach(function (s) {
-        if (s.kind === 'ext' && normPath(s.path) === np) hit = s;
-      });
-      if (hit) { refreshSubtitleMenu(); return hit; }
+      subItems.forEach(function (s) { if (s.path && normPath(s.path) === np) hit = s; });
+      if (hit) return hit;
       var ext = String(p).split('.').pop().toLowerCase();
-      var item = {
-        id: 'ext:' + p, kind: 'ext', name: pathName(p), path: p,
-        type: ext === 'ass' || ext === 'ssa' ? 'ass' : (ext === 'vtt' ? 'vtt' : 'srt'), dropped: true,
+      return {
+        id: 'mpvfile:' + p, kind: 'mpvFile', name: pathName(p), path: p, dropped: true,
+        type: ext === 'ass' || ext === 'ssa' ? 'ass' : (ext === 'vtt' ? 'vtt' : 'srt'),
       };
-      subItems.push(item);
-      refreshSubtitleMenu();
-      return item;
     }
 
-    // ---- PGS 位图字幕 ----
-    // Rust 侧用 libpgs 按 MKV 的 Cues 索引只读字幕块（潘神 35.6 GB 只读 13.4 MB）解出位图，
-    // 这里只负责把它按时钟贴到画面上：不转码、不 OCR、不落盘。
-    var pgsIndexData = null; // { canvas_w, canvas_h, events: [{start,end,x,y,w,h}] }（毫秒）
-    var pgsTrackNo = -1;     // 已挂载的轨道号（MKV TrackNumber）
-    var pgsOwnerPath = '';   // 这份数据属于哪个视频
-    var pgsEl = null;        // 覆盖层容器
-    var pgsImg = null;       // 当前位图
-    var pgsCache = {};       // 事件序号 -> data URL
-    var pgsActiveIdx = -1;
-    var pgsToken = 0;        // 换片/换轨时作废在途请求
-
-    function pgsHost() {
-      if (!art) return null;
-      return (art.template && (art.template.$player || art.template.$container)) || $('player');
-    }
-
-    function ensurePgsLayer() {
-      var host = pgsHost();
-      if (!host) return null;
-      if (!pgsEl || !pgsEl.isConnected || pgsEl.parentElement !== host) {
-        if (pgsEl) pgsEl.remove();
-        pgsEl = document.createElement('div');
-        pgsEl.id = 'pgsLayer';
-        pgsEl.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:20;overflow:hidden;display:none';
-        pgsImg = document.createElement('img');
-        pgsImg.alt = '';
-        pgsImg.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;display:none';
-        pgsEl.appendChild(pgsImg);
-        host.appendChild(pgsEl);
-      }
-      return pgsEl;
-    }
-
-    // 位图字幕要贴的位置：容器的**可视画面框**，不是容器本身。以前这里假定
-    // `.art-video` 是 object-fit:fill、画面铺满容器，于是把容器当内容框 —— 那只在
-    // 「拉伸」模式下成立。默认改成「适应」之后，有黑边时真正有像素的画面比容器小一圈，
-    // 继续按容器算会让位图整体偏出去（宽出黑边、上下也偏）。
-    function videoContentBox() {
-      var v = art && art.video;
-      var host = pgsEl && pgsEl.parentElement;
-      if (!v || !host) return null;
-      return videoPictureBox(host.clientWidth, host.clientHeight, v.videoWidth, v.videoHeight, appSettings.fit);
-    }
-
-    // 适配模式或窗口尺寸变了要重排当前这张位图。object-fit 变化不改变元素尺寸，
-    // ResizeObserver 收不到，所以由 applyFitMode 广播 bplayer:fit 事件来通知。
-    function refreshPgsLayout() {
-      if (!pgsIndexData || pgsActiveIdx < 0) return;
-      var ev = pgsIndexData.events[pgsActiveIdx];
-      if (ev) layoutPgsImg(ev);
-    }
-
-    function layoutPgsImg(ev) {
-      if (!pgsImg || !pgsIndexData) return;
-      var box = videoContentBox();
-      if (!box) return;
-      var sx = box.w / (pgsIndexData.canvas_w || 1920);
-      var sy = box.h / (pgsIndexData.canvas_h || 1080);
-      pgsImg.style.left = (box.x + ev.x * sx) + 'px';
-      pgsImg.style.top = (box.y + ev.y * sy) + 'px';
-      pgsImg.style.width = (ev.w * sx) + 'px';
-      pgsImg.style.height = (ev.h * sy) + 'px';
-    }
-
-    function pgsEventAt(tSec) {
-      if (!pgsIndexData) return -1;
-      var ev = pgsIndexData.events;
-      var t = tSec * 1000;
-      var lo = 0;
-      var hi = ev.length - 1;
-      var best = -1;
-      while (lo <= hi) {
-        var mid = (lo + hi) >> 1;
-        if (ev[mid].start <= t) { best = mid; lo = mid + 1; } else { hi = mid - 1; }
-      }
-      if (best < 0) return -1;
-      return t < ev[best].end ? best : -1;
-    }
-
-    function pgsTrimCache(center) {
-      var keys = Object.keys(pgsCache);
-      if (keys.length < 80) return;
-      keys.forEach(function (k) {
-        if (Math.abs(Number(k) - center) > 40) delete pgsCache[k];
-      });
-    }
-
-    function pgsPump() {
-      if (!pgsIndexData || !pgsImg || !art) return;
-      var idx = pgsEventAt(art.currentTime || 0);
-      if (idx >= 0) layoutPgsImg(pgsIndexData.events[idx]); // 每次都对一遍，缩放/全屏也跟着变
-      if (idx === pgsActiveIdx) return;
-      pgsActiveIdx = idx;
-      if (idx < 0) { pgsImg.style.display = 'none'; return; }
-      pgsImg.style.display = '';
-      var cached = pgsCache[idx];
-      if (cached) { pgsImg.src = cached; return; }
-      var token = pgsToken;
-      invoke('pgs_image', { index: idx }).then(function (b64) {
-        if (token !== pgsToken) return;
-        var url = 'data:image/png;base64,' + b64;
-        pgsCache[idx] = url;
-        pgsTrimCache(idx);
-        if (pgsActiveIdx === idx && pgsImg) pgsImg.src = url;
-      }).catch(function () { });
-    }
-
-    // 位图字幕的时钟来源。注意：createPlayer 在外层作用域，看不到本块里的函数
-    // （块级函数声明不外泄），所以监听必须在这里绑，不能塞进 createPlayer。
-    function attachPgsEvents() {
-      var v = art && art.video;
-      if (!v || v.__pgsBound) return;
-      v.__pgsBound = true;
-      v.addEventListener('timeupdate', pgsPump);
-      v.addEventListener('seeking', pgsPump);
-      v.addEventListener('loadedmetadata', pgsPump);
-      v.addEventListener('play', pgsPump);
-      // 元数据到达后才第一次知道真实画面尺寸，这时必须重排一次
-      v.addEventListener('loadedmetadata', refreshPgsLayout);
-      // 适配模式切换时要重排：object-fit 变了但元素尺寸没变，ResizeObserver 收不到。
-      // 暂停状态下也没有 timeupdate 来"顺手"触发，所以两路都接。
-      document.addEventListener('bplayer:fit', refreshPgsLayout);
-      // 窗口缩放/进出全屏：容器尺寸变了，可视画面框跟着变
-      if (window.ResizeObserver && !v.__pgsResizeBound) {
-        var host = pgsHost();
-        if (host) {
-          v.__pgsResizeBound = true;
-          v.__pgsResize = new ResizeObserver(function () { refreshPgsLayout(); });
-          v.__pgsResize.observe(host);
-        }
-      }
-    }
-
-    function mountPgsSubtitle(s, silent) {
-      if (!currentVideoPath || !art) return;
-      // 位图字幕挂在图像层上，文本层的延时/重建依据一律作废：PGS 的时间轴不走 SRT 文本，
-      // 留着旧的 subSourceText 会让"拖一下延时"把已经收起的文本字幕又 switch 回来。
-      subSourceText = '';
-      subSourceItem = null;
-      if (pgsIndexData && pgsTrackNo === s.track && pgsOwnerPath === currentVideoPath) {
-        mountedSubId = s.id;
-        if (art.subtitle) art.subtitle.style({ display: 'none' });
-        if (pgsEl) pgsEl.style.display = '';
-        ensurePgsLayer();
-        pgsActiveIdx = -1;
-        pgsPump();
-        refreshSubtitleMenu();
-        return;
-      }
-      unmountPgs();
-      var token = ++pgsToken;
-      // 位图索引也是异步回包：用户可能已经改选/关闭，这份索引不再属于当前选择
-      var wantPick = subPickSeq;
-      var path = currentVideoPath;
-      toast('正在解析位图字幕（' + clipName(s.name) + '）…', 4000);
-      invoke('pgs_open', { videoPath: path, track: s.track }).then(function (idx) {
-        if (token !== pgsToken) return;
-        if (wantPick !== subPickSeq) return; // 用户已改选/关闭，索引作废
-        if (!idx || !idx.events || !idx.events.length) { toast('这条字幕轨里没有可显示的位图', 6000); return; }
-        pgsIndexData = idx;
-        pgsTrackNo = s.track;
-        pgsOwnerPath = path;
-        pgsCache = {};
-        pgsActiveIdx = -1;
-        mountedSubId = s.id;
-        if (art.subtitle) art.subtitle.style({ display: 'none' });
-        ensurePgsLayer();
-        attachPgsEvents();
-        pgsEl.style.display = '';
-        pgsPump();
-        refreshSubtitleMenu();
-        if (!silent) toast('位图字幕已就绪：' + clipName(s.name) + '（' + idx.events.length + ' 条）', 4000);
-      }).catch(function (e) {
-        if (token !== pgsToken) return;
-        toast('位图字幕解析失败：' + e, 8000);
-      });
-    }
-
-    function unmountPgs() {
-      pgsToken++;
-      if (pgsEl) pgsEl.style.display = 'none';
-      if (pgsImg) { pgsImg.removeAttribute('src'); pgsImg.style.display = 'none'; }
-      pgsCache = {};
-      pgsActiveIdx = -1;
-      pgsIndexData = null;
-      pgsTrackNo = -1;
-      pgsOwnerPath = '';
-      try { invoke('pgs_close').catch(function () { }); } catch (e) { }
-    }
-
+    /** 关闭字幕：mpv 写 sid=no（前端传 null），并把 sub-visibility 恢复可见。 */
     function unmountSubtitle() {
       mountedSubId = '';
+      subtitleAutoSuppressed = true;  // 用户主动关的，别再被自动挂载顶回来
       $('subtitlePanel').hidden = true;
-      unmountPgs();
-      // 关闭也是"用户当前选择变了"：推进选择代际，让在途的抽取/位图回包作废，
-      // 否则后台刚抽完的字幕会在用户关掉之后自己又挂回来。
-      // 但**不置 manual** —— 关掉不等于"我要手动"，以后自动匹配还该生效。
-      bumpSubPick();
-      // 关闭字幕：原文和延时的重建依据一起作废，否则拖一下延时会把刚关掉的字幕重新挂回来
-      subSourceText = '';
-      subSourceItem = null;
-      // 关闭字幕：当前这条和正在 switch 的那条都不再有任何轨会引用，立刻回收。
-      // 否则要等下一次成功挂载才释放（每次关字幕都漏一个 blob）。
-      if (switchingSubBlobUrl) { try { URL.revokeObjectURL(switchingSubBlobUrl); } catch (e) { } switchingSubBlobUrl = ''; }
-      if (lastSubBlobUrl) { try { URL.revokeObjectURL(lastSubBlobUrl); } catch (e) { } lastSubBlobUrl = ''; }
-      if (art) art.subtitle.style({ display: 'none' });
+      var mpv = window.DesktopMpv;
+      if (mpv && typeof mpv.setSid === 'function') mpv.setSid(null);
+      if (mpv && typeof mpv.setSubVisible === 'function') mpv.setSubVisible(true);
       refreshSubtitleMenu();
+      setTimeout(function () { if (mpvMode) refreshMpvMenus(); }, 350);
     }
 
-    // 自动挂载优先级（用户定）：外挂字幕 > 内嵌默认轨 > 什么都不做。
-    // 不再做「精确同名 > 语言变体 > 位图」的多级排序 —— 只要有外挂就用外挂（文件名
-    // 差不多就够了，没必要因为后缀差个 .chs 就退而求其次去抽内嵌）；没有外挂才看内嵌，
-    // 而且只认标记为默认的那条，多条内嵌轨又都没标默认时不替用户做主。
-    // 一条候选都没有时静默返回：开片不该被字幕的事情打扰。
-    function autoMountSubtitle() {
-      // B4：用户已经亲手选过字幕（菜单点选 / 拖入文件，含 PGS 位图轨），
-      // 自动挂载只管"没选过"的情况，不能再覆盖他的选择。
-      if (subtitleManual) return;
-      // 1) 外挂：精确同名、语言后缀变体、拖进来的都算
-      var ext = subItems.filter(function (s) { return s.kind === 'ext'; })[0];
-      if (ext) { mountSubtitle(ext, true); return; }
-      // 2) 内嵌默认轨：抽内嵌要读整遍文件（几秒），仍然尊重「自动转换字幕」开关
-      if (!appSettings.autoSubtitle) return;
-      var textDefault = subItems.filter(function (s) { return s.kind === 'embedded' && s.default; })[0];
-      if (textDefault) { mountSubtitle(textDefault, true); return; }
-      var bmpDefault = subItems.filter(function (s) { return s.kind === 'bitmap' && !s.disabled && s.default; })[0];
-      if (bmpDefault) { mountSubtitle(bmpDefault, true); return; }
-      // 没标默认、但整部片只有一条内嵌文本轨：它就是唯一选择，挂上
-      var embAll = subItems.filter(function (s) { return s.kind === 'embedded'; });
-      if (embAll.length === 1) { mountSubtitle(embAll[0], true); return; }
-      // 位图兜底：文本轨一条可用的都没有时，能看的位图也比没字幕强
-      // （《潘神》这类全 PGS 的片，以前自动字幕等于没开）
-      var bmpAny = subItems.filter(function (s) { return s.kind === 'bitmap' && !s.disabled; })[0];
-      if (bmpAny) { mountSubtitle(bmpAny, true); return; }
-      // 4) 外挂和内嵌都没有：什么都不做，也不提示
-    }
 
     /* ---- B3 断点续播的 UI 与时机 ----
      * 存档规则全在外层 resumeStore 纯函数里，这里只管"什么时候问、什么时候记"。
@@ -3597,41 +3244,6 @@
       try { Promise.resolve(art.play()).catch(function () { }); } catch (e) { }
     });
 
-    // 只剩音轨一颗胶囊：后端只给音轨发 transcode://progress，字幕抽取只有 done / error，
-    // 胶囊上除了「后台处理字幕」一句文案什么都显示不出来，和左上角 toast 重复
-    // （2026-12-13 用户要求去掉字幕胶囊）。
-    function pillText(percent, written) {
-      var s = '⏳ 后台处理音轨';
-      if (percent >= 0) s += ' ' + Math.round(percent) + '%';
-      if (written) s += ' · ' + fmtBytes(written);
-      return s;
-    }
-    function updatePill(percent, written) {
-      var el = pillEls.audio;
-      if (!el) return;
-      el.textContent = pillText(percent, written);
-      el.classList.add('show');
-    }
-    function hidePill() {
-      if (pillEls.audio) pillEls.audio.classList.remove('show');
-    }
-    function syncPill() {
-      if (!audioJob.video) hidePill();
-    }
-    // 清记账位后统一走 syncPill
-    function clearAudioJob() { audioJob.video = ''; audioJob.ordinal = -1; syncPill(); }
-    function clearSubJob() { subJob.video = ''; subJob.index = -1; subJob.item = null; subJob.pick = -1; }
-    // 点胶囊取消全部：音轨和字幕是两个独立任务槽，只取消 audio 会让字幕继续在后台跑完。
-    pillStackEl.addEventListener('click', function () {
-      // 命令改成返回 Result 之后必须接 catch，否则 reject 会变成 unhandled rejection。
-      invoke('transcode_cancel_all').then(function (n) {
-        clearAudioJob();
-        clearSubJob();
-        hidePill(); // 用户手动取消：不管后端有没有数出来，胶囊都该立刻收
-        if (n) toast('已取消后台处理');
-      }).catch(function () { });
-    });
-
     // ---- 停止播放：关掉当前视频，回到空态 ----
     // 语义是「卸载媒体」，不是「暂停回开头」——后者用进度条就能做。而「退出当前片」
     // 以前完全没有入口：placeholder 一旦 hide 就再也不恢复，播过一片就回不到空态。
@@ -3648,27 +3260,17 @@
       // 停止 = 本次会话对这部片的续播提示到此结束：令牌必须复位，否则下次再打开同一部片，
       // offerResume 会当成「已经问过」直接跳过，刚存下的进度连问都不问（等于白存）。
       resumeHintedPath = '';
-      // 2) 作废所有在途请求：fs_stat / 探测 / 字幕抽取 / 弹幕配对 / PGS 回来的结果全丢弃，
-      //    否则停止之后它们还会往空态界面上写东西（弹幕条数、字幕菜单、胶囊进度）。
+      // 2) 作废所有在途请求：fs_stat / 字幕扫描 / 弹幕配对回来的结果全丢弃，
+      //    否则停止之后它们还会往空态界面上写东西。
       videoLoadSeq++;
-      probeToken++;
-      pgsToken++;
       danmakuLoadToken++;
-      subPickSeq++;
-      // 3) 停后台任务 + 收胶囊/续播条
-      try { invoke('transcode_cancel_all').catch(function () { }); } catch (e) { }
-      clearAudioJob();
-      clearSubJob();
-      hidePill();
+      // 3) 收续播条
       hideResumeBar();
       resumeReady = false;
       resumeBarItem = null;
       // 4) 卸播放资源
       try { art.pause(); } catch (e) { }
-      unmountPgs();
       unmountSubtitle();
-      releaseVideoAudio();
-      resetExternalAudio();
       // 5) 清界面
       clearDanmaku();
       closeOtherPanels('');
@@ -3680,27 +3282,34 @@
       // 6) 清状态（与 desktopLoadVideo 开片时的重置项一一对应，漏一个就会串到下一部）
       currentVideoPath = '';
       currentVideoName = '';
-      probeTracks = null;
-      probeDurationUs = null;
-      probeFailed = false;
-      fullCacheActive = false;
       subItems = [];
       mountedSubId = '';
       droppedSubs = [];
-      subtitleManual = false;
       danmakuManual = false;
       subDelayMs = 0;
-      subSourceText = '';
-      subSourceItem = null;
       refreshSubStyleControls();
+      // mpv 通路的轨道缓存/菜单签名一并清掉（下次开片由 track-list 重新填）
+      mpvAudioList = [];
+      mpvSubList = [];
+      mpvMenuSig = '';
+      mpvFitKey = '';
+      updateAudioInfo();
       currentEpIndex = -1;
       // 播放列表留着（用户可能还想从里面挑别的集），只是不再高亮任何一集
       renderPlaylist();
       // 7) 卸掉媒体源：不卸的话 29 GB 的片会一直占着文件句柄，用户想删/移文件会被占用。
-      //    removeAttribute + load() 让内核回到 NETWORK_EMPTY；下次开片由 art.url 重新设源。
-      var media = art.video;
-      if (media) {
-        try { media.removeAttribute('src'); media.load(); } catch (e) { }
+      //    mpv 通路：close() 内部 = mpv_stop + 给垫片补一次 pause（时间轴清零）。
+      //    **必须在第 1 步「保存续播位置」之后调** —— close 会把 art.video.currentTime
+      //    清成 0，先 close 再存就是拿 0 覆盖用户真实进度。同时把宿主子窗口藏起来，
+      //    否则 mpv 的最后一帧会一直挂在首页下面（首页占位页只有 stage 那一块不透明）。
+      if (window.DesktopNativePlayer) {
+        window.DesktopNativePlayer.close();
+        mpvLeavePlayback();
+      } else {
+        var media = art.video;
+        if (media) {
+          try { media.removeAttribute('src'); media.load(); } catch (e) { }
+        }
       }
       // 8) 藏掉播放器、露出占位页。
       //    不用 z-index 盖：Artplayer 的 .art-bottom 是 z-index:60，placeholder 只有 5，
@@ -3725,45 +3334,34 @@
       if (st.kind !== 'file') { toast('文件不存在：' + clipName(name, 40)); return 0; }
       var prevVideoPath = currentVideoPath; // 用来区分「真换片」和「同一文件重开」
       currentVideoPath = normPath(path);
-      probeTracks = null;
-      probeDurationUs = null;
-      probeFailed = false; // 新片重新探测；旧片的失败态不能留到新片上
-      fullCacheActive = false;
       subItems = [];
       mountedSubId = '';
       droppedSubs = []; // 拖入的字幕只对当前这部片有效
-      // B4：手动选择令牌按当前视频归属 —— 上一部的手动选择绝不能把新片的自动匹配也关掉
-      subtitleManual = false;
+      // mpv 通路的轨道缓存按片重置：track-list 是异步到的，旧片的表不能先亮在菜单里
+      mpvAudioList = [];
+      mpvSubList = [];
+      mpvMenuSig = '';
+      mpvFitKey = '';
+      updateAudioInfo();
       danmakuManual = false;
-      // 延时只对当前这部片有效：换片归零，并把上一部的字幕原文一并作废
-      // （原文不清掉的话，新片还没挂字幕时拖一下延时会把上一部的字幕重新 switch 回来）。
+      // 延时只对当前这部片有效：换片归零（mpv 的 sub-delay 是跨文件保留的属性，
+      // 打开后还会在下面强制重推一次）。
       subDelayMs = 0;
-      subSourceText = '';
-      subSourceItem = null;
       refreshSubStyleControls(); // 面板开着时滑块要跟着回 0
-      if (art) art.subtitle.style({ display: 'none' }); // 上一部的字幕先藏起来，扫描到新的会自动挂载
-      // 换片即中断上一部的后台处理（转码/抽字幕）：不让它在后台偷偷跑完占磁盘和 CPU。
-      // 音轨和字幕抽取是两个独立的任务槽，必须一起取消；而且不能靠记账位判断有没有活干
-      // —— 前端没记账不代表后端手上没有任务（刚完成一条又起了另一条）。
-      // 半成品由 Rust 工作线程清理；关窗时另有 window Destroyed 兜底杀进程。
-      try { invoke('transcode_cancel_all').catch(function () { }); } catch (e) { }
-      clearAudioJob();
-      clearSubJob();
-      hidePill(); // 新片从零开始，旧片的胶囊一律收掉
-      resetExternalAudio();
-      // 换片路径不走 unmountSubtitle（它会隐藏字幕层、推进选择代际，副作用不对），但上一部
-      // 文本字幕的 blob 必须在这里回收：只动 blob 记账变量。否则每部片漏一份，要等下次成功
-      // 切换字幕或停止播放才释放（长剧集一路看下去就是持续泄漏）。
-      if (switchingSubBlobUrl) { try { URL.revokeObjectURL(switchingSubBlobUrl); } catch (e) { } switchingSubBlobUrl = ''; }
-      if (lastSubBlobUrl) { try { URL.revokeObjectURL(lastSubBlobUrl); } catch (e) { } lastSubBlobUrl = ''; }
-      // 上一次被强杀/崩溃会留下 *.tmp.* 半成品，打开这部片时顺手清掉
-      try { invoke('clean_sidecar_tmp', { videoPath: path }).catch(function () { }); } catch (e) { }
-      unmountPgs(); // 上一部的位图字幕数据（Rust 侧约 30 MB）随换片释放
       // 换片立刻撤掉上一部的弹幕：pair_danmaku 要读盘（网络盘/大目录可达数秒），
       // 那几秒里画面已经是新片、弹幕还在飘上一部的（手机版拿到文件第一件事就是 clearDanmaku）。
       // 同一文件重开不清：保留「重开同一片时弹幕不闪一下」的既有行为。
       if (prevVideoPath && prevVideoPath !== normPath(path)) clearDanmaku();
+      // mpv 通路（P1）：换源之前先把片源交给 mpv。这里传的必须是**原始绝对路径**——
+      // mediaUrl() 生成的是 asset.localhost 私有协议，mpv 读不到。art.url 照旧传原值：
+      // 垫片不真加载，只把换源当信号（清时间轴 + 发 loadstart）。
+      // 用 await 是为了把顺序钉死（open 落地后再设 art.url）。
+      // eof 换片竞态在接线层修掉了（open() 铸代际 + 1.5s 静默），这里不再做 close 兜底。
+      if (window.DesktopNativePlayer) await mpvOpenVideoAsync(path);
       setVideoFromUrl(mediaUrl(path), name, st.size);
+      // 宿主子窗口显示出来并按当前可见画面摆一次（真实画面尺寸到了，
+      // video:loadedmetadata / Artplayer resize 会再摆一次）。
+      mpvEnterPlayback();
       // 换片/换集：上一部的续播选择条立刻收起，并把"元数据已就绪"复位 ——
       // 换源那一瞬 duration/currentTime 还是旧片的，不复位会把旧进度记到新路径上。
       hideResumeBar();
@@ -3772,9 +3370,14 @@
       // offerResume 会直接跳过，续播提示永远不再出现。
       resumeHintedPath = '';
       bindResumeEvents(); // 首次载片时 art 才建出来，监听在这里补挂（内部只挂一次）
-      handleAudioCodecs(path, name);
-      // 外挂字幕扫描对全部视频类型生效（内嵌轨只有 MKV 能探测，由 handleAudioCodecs 补齐）
-      if (!/\.(mkv|mka|webm)$/i.test(name)) buildSubtitleMenu(path, null, ++probeToken);
+      // mpv 通路：换片后强制把字幕样式重推一遍。mpv 的 sub-delay / sub-pos 是播放器
+      // 全局属性、跨文件保留：不强制重推的话上一部拖过的延时会被新片继承（延时按规格
+      // 只对当前片有效，subDelayMs 已在上面的重置里归零）。
+      if (window.DesktopNativePlayer) {
+        pushMpvSubtitleStyle(true);
+        applyMpvFit();
+      }
+      refreshTracks(); // 按 mpv track-list 重建字幕/音轨菜单（含几次重试兜底）
       var dir = pathDir(path);
       if (epIndex == null) {
         if (!playlist.length || playlistDir !== normPath(dir)) await loadPlaylist(dir, false);
@@ -3786,7 +3389,7 @@
       }
       currentEpIndex = epIndex;
       renderPlaylist();
-      // 弹幕：手动拖入优先，否则零授权同名配对（直接打开 (AAC) 缓存时按原文件名配对）。
+      // 弹幕：手动拖入优先，否则零授权同名配对。
       // 读盘期间用户可能已经换了片：结果回来时先确认当前片还是本部，不等就整段作废。
       // 否则 A 片的弹幕晚到会滚到 B 片上（B 自己刚挂好的弹幕被覆盖，或者 B 被误清空）。
       if (manualDanPath) {
@@ -3807,10 +3410,9 @@
         danmakuManual = true;
         desktopLoadDanmaku(pathName(manualDanPath), manualText);
       } else {
-        var pairPath = / \(AAC\)\.mkv$/i.test(name) ? path.replace(/ \(AAC\)\.mkv$/i, '.mkv') : path;
-        var pair = await invoke('pair_danmaku', { videoPath: pairPath });
+        var pair = await invoke('pair_danmaku', { videoPath: path });
         if (seq !== videoLoadSeq) return 0; // 已换片，丢弃
-        if (normPath(currentVideoPath) !== normPath(path)) return 0; // 已换片，丢弃；下面的 clearDanmaku 也不能执行
+        if (normPath(currentVideoPath) !== normPath(path)) return 0; // 已换片，丢弃；下面的 toast / clearDanmaku 也不能执行
         // B4：pair_danmaku 要读盘（网络盘可达数秒），这期间用户可能已经手动拖入弹幕。
         // 晚到的自动结果直接丢弃：不清空他挂的内容。
         if (danmakuManual) return seq;
@@ -3826,20 +3428,6 @@
       openFolder: openFolderAndPlay,
       // 拖入字幕的入口（拖放回调与外部调试共用）
       addSubtitle: addDroppedSubtitle,
-      // 位图字幕调试入口：DevTools 里 `__BplayerDesktop.pgs` 可直接看索引/命中/缓存状态
-      get pgs() {
-        return {
-          hasIndex: !!pgsIndexData,
-          events: pgsIndexData ? pgsIndexData.events.length : 0,
-          canvas: pgsIndexData ? [pgsIndexData.canvas_w, pgsIndexData.canvas_h] : null,
-          active: pgsActiveIdx,
-          cache: Object.keys(pgsCache).length,
-          t: art ? +Number(art.currentTime).toFixed(2) : null,
-          hit: pgsIndexData ? pgsEventAt(art ? art.currentTime : 0) : null,
-          layer: pgsEl ? pgsEl.style.display : null,
-          img: pgsImg ? { len: (pgsImg.src || '').length, w: pgsImg.style.width, h: pgsImg.style.height, disp: pgsImg.style.display } : null
-        };
-      }
     };
 
     $('btnOpenVideo').addEventListener('click', async function () {
@@ -3868,8 +3456,6 @@
     hideToast(); // 设置页是模态，压在它上面的提示先收掉，免得挡住内容
     closeOtherPanels(''); // 右侧浮窗也收掉，别从模态后面露出来
     $('settingsMask').hidden = false;
-    $('optAutoAudio').checked = appSettings.autoAudio;
-    $('optAutoSubtitle').checked = appSettings.autoSubtitle;
     invoke('get_autostart').then(function (on) {
       $('optAutostart').checked = !!on;
     }).catch(function () { $('optAutostart').checked = false; });
@@ -3897,17 +3483,6 @@
     });
   });
 
-  $('optAutoAudio').addEventListener('change', function () {
-    appSettings.autoAudio = this.checked;
-    saveAppSettings();
-    toast(this.checked ? '已开启：自动转换不支持的音轨' : '已关闭：不支持的音轨需在「音轨」菜单里手动点选');
-  });
-
-  $('optAutoSubtitle').addEventListener('change', function () {
-    appSettings.autoSubtitle = this.checked;
-    saveAppSettings();
-    toast(this.checked ? '已开启：自动转换内嵌字幕' : '已关闭：内嵌字幕需在「字幕」菜单里手动选择');
-  });
     $('plClose').addEventListener('click', function () { $('playlist').classList.remove('open'); });
     $('btnAudioEntry').addEventListener('click', function () {
       var panel = $('audioPanel');
@@ -3927,13 +3502,7 @@
     $('subtitleClose').addEventListener('click', function () { $('subtitlePanel').hidden = true; });
 
     // ---- 字幕样式 / 延时面板 ----
-    // 改延时：拖滑块（input）只更新数值和文案；松手（change）才真正重建字幕轨。
-    // 一次拖动会连发几十个 input，每个都 switch 一遍等于把整份 SRT 重新 fetch + 解析几十遍。
-    function commitSubDelay() {
-      // 没有在播的文本字幕时只更新数值：没有轨可重建（PGS 位图字幕的时间轴不走 SRT 文本）
-      if (!art || !subSourceText || !subSourceItem) return;
-      mountSubtitleText(subSourceText, subSourceItem, true, { keepSource: true, noName: true });
-    }
+    // 改字号/颜色/描边/延时都只是把值下发成 mpv 的 sub-* 属性（毫秒级，不重建任何东西）。
 
     function bindSubtitleStylePanel() {
       $('subSize').addEventListener('change', function () {
@@ -3961,7 +3530,7 @@
         // 只更新数值和文案，不重建字幕轨（重建统一在 change 里做）
         setSubDelay(Math.round(Number(this.value) * 1000));
       });
-      $('subDelay').addEventListener('change', function () { commitSubDelay(); });
+      $('subDelay').addEventListener('change', function () { pushMpvSubtitleStyle(false); });
       $('subReset').addEventListener('click', function () {
         subStyle = defaultSubStyle();
         applySubtitleStyle();
@@ -4058,14 +3627,14 @@
         if (!own || own !== videoLoadSeq) return;
         if (sub) {
           var vs = addDroppedSubtitle(sub);
-          if (vs) mountSubtitle(vs, false);
+          if (vs) mountMpvSubtitle(vs, false);
         }
         return;
       }
       if (sub) {
         if (!currentVideoPath) { toast('先打开一个视频，再把字幕拖进来'); return; }
         var s2 = addDroppedSubtitle(sub);
-        if (s2) mountSubtitle(s2, false);
+        if (s2) mountMpvSubtitle(s2, false);
         return;
       }
       if (dan) {
@@ -4079,9 +3648,6 @@
       } else toast('未识别的文件：请拖入视频、弹幕（xml / json）或字幕（srt / ass / vtt）');
     });
 
-    // 转码进度/完成/失败事件（Rust 侧 ffmpeg 工作线程发出）。
-    // 后端有 audio / subtitle 两个独立槽，事件必须按 kind 分流到各自的记账位，
-    // 否则一个槽的收尾会把另一个槽还在跑的任务当成过期事件丢掉。
     // ---- 从命令行 / 文件关联打开 ----
     // Windows 的「打开方式」、双击关联文件，本质都只是把路径塞进新进程的 argv。
     // 两条路都要接，因为前端就绪状态不同：
@@ -4099,79 +3665,19 @@
     T.event.listen('bplayer://open-file', function (ev) {
       if (typeof ev.payload === 'string') openFromCommandLine(ev.payload);
     });
+    // 首帧画完再让后端把窗口显示出来（窗口以 visible=false 启动，避免 WebView2
+    // 还没画出页面时先闪一下白底）。双 rAF 保证这一帧真的出过，慢机器也不会露白。
+    try {
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          invoke('ui_ready').catch(function () {});
+        });
+      });
+    } catch (e) { invoke('ui_ready').catch(function () {}); }
     invoke('take_open_file').then(openFromCommandLine).catch(function (e) {
       diag('open-file-err', { err: String(e) }); // 老版本后端没有这个命令：忽略，不影响正常启动
     });
 
-    T.event.listen('transcode://progress', function (ev) {
-      var p = ev.payload || {};
-      var vid = p.video ? normPath(p.video) : '';
-      if (p.kind === 'subtitle' || !vid || vid !== audioJob.video) return;
-      updatePill(p.percent, p.written);
-    });
-    T.event.listen('transcode://done', function (ev) {
-      var p = ev.payload || {};
-      var isSub = p.kind === 'subtitle';
-      var job = isSub ? subJob : audioJob;
-      var vid = p.video ? normPath(p.video) : '';
-      if (!vid || vid !== job.video) {
-        // 迟到的完成通知（属于上一部片、换片时没来得及杀掉的）：只提示，别动当前记账
-        toast('后台处理完成');
-        return;
-      }
-      if (isSub) {
-        var s = subJob.item;
-        var jobPick = subJob.pick; // 发起这次抽取时的用户选择代际
-        clearSubJob(); // 只清字幕槽：音轨槽还可能在跑，syncPill 自己判断要不要收胶囊
-        // B4：后台抽取期间用户可能已经改选别的字幕、或把字幕关了。这份文本已经不属于
-        // "用户当前选择"，直接丢弃 —— 否则它会把用户刚选的轨顶掉（这就是手动选择被
-        // 晚到的自动结果覆盖的典型现场）。
-        if (jobPick !== subPickSeq) return;
-        if (s && p.text && normPath(currentVideoPath) === vid) {
-          // 字幕走内存：ffmpeg 管道抽出的文本随事件带回，直接挂载
-          mountSubtitleText(p.text, s, false);
-        }
-      } else {
-        // 音轨的轨号只能来自事件本身，不能读记账位：同片换轨时 ensureAudioTrack 已经把
-        // audioJob.ordinal 覆盖成新轨号，旧任务收尾时再读它就等于把旧 mka 当成新轨挂上
-        // （声音是 A 轨、菜单高亮 B 轨）。后端补的 p.index 是 0 基 audio_index，这里 +1
-        // 转成 1 基 ordinal；旧后端没有这个字段时回落到记账位，保持原行为。
-        var evOrdinal = (typeof p.index === 'number') ? p.index + 1 : audioJob.ordinal;
-        // 先判归属再动账：这条 done 若不是当前记账的任务（同片换轨时已被让位），产物
-        // 已经在磁盘上，用户再点该轨会命中缓存直接挂载 —— 这里只提示，不挂载、不动账。
-        if (!(audioJob.video === vid && audioJob.ordinal === evOrdinal)) {
-          toast('后台处理完成');
-          return;
-        }
-        clearAudioJob();
-        if (evOrdinal > 0) engageExternalAudio(p.video, p.out, evOrdinal, false); // 正播这个文件：直接挂载外挂音频
-      }
-    });
-    T.event.listen('transcode://error', function (ev) {
-      var p = ev.payload || {};
-      var isSub = p.kind === 'subtitle';
-      var job = isSub ? subJob : audioJob;
-      var vid = p.video ? normPath(p.video) : '';
-      if (!vid || vid !== job.video) return; // 不是当前记账的任务：别动别的槽，也别弹错
-      if (isSub) clearSubJob(); else clearAudioJob();
-      toast((isSub ? '字幕抽取失败：' : '音轨转换失败：') + (p.message || '未知错误'), 8000);
-    });
-    // 任务被取消/让位（换片、换轨、点 pill）时后端发这个事件。它**只做 UI 提示**，
-    // 绝不清记账位：同一部片里换轨时旧任务被让位杀掉，cancelled 会先到、新任务的 done
-    // 后到；在这里清账的话，紧随其后的新 done 会被当成过期事件丢掉，产物永远认领不上。
-    // 状态清理的责任在发起方（换片 / 点 pill 自己调的 transcode_cancel_all 回调），不依赖事件。
-    T.event.listen('transcode://cancelled', function (ev) {
-      var p = ev.payload || {};
-      var isSub = p.kind === 'subtitle';
-      var job = isSub ? subJob : audioJob;
-      var vid = p.video ? normPath(p.video) : '';
-      if (!vid || vid !== job.video) return; // 上一部片被取消（换片时），不该提示
-      // 这里只能按各自记账位判断能不能收（syncPill），不能直接 hidePill(kind)：片内换轨收到的
-      // 是旧任务的 cancelled，此时新任务正在同一个槽里跑，直接收胶囊会把新任务的进度条误藏掉。
-      // 同样的判断也保证「音轨让位」不会顺手收掉字幕那颗还在跑的胶囊。
-      syncPill();
-      toast(isSub ? '上一条字幕抽取已被中断' : '音轨转换已被中断', 5000);
-    });
 
     // 版本号由后端 app_version 命令供给。前端先落地、命令可能还没注册，
     // 所以任何失败都停在占位「—」：设置页不能因为读不到版本就报错或空一块。
@@ -4186,6 +3692,16 @@
       } catch (e) { /* 同上：绝不让版本号拖垮设置页 */ }
     }
     loadAppVersion();
+
+    // ---- mpv track-list 变化 → 重建字幕/音轨菜单（P2）----
+    // 换片、sub-auto=fuzzy 拉起外挂轨、换轨都会让 mpv 推 track-list property-change，
+    // 接线层拉完轨道表后从这里回调；面板/信息卡都按 mpv 的真值刷新。
+    if (mpvMode && window.DesktopNativePlayer && typeof window.DesktopNativePlayer.onTracks === 'function') {
+      window.DesktopNativePlayer.onTracks(function () {
+        if (!mpvMode || !currentVideoPath) return;
+        refreshMpvMenus();
+      });
+    }
 
     renderPlaylist();
   }
@@ -4208,7 +3724,7 @@
     get dedupe() { return dedupeOnScreen; },
     get dedupeSpan() { return danmakuOnScreenSeconds(); },
     // 字幕样式/延时诊断：DevTools 里直接看运行时状态（面板控件的 DOM 值不等于运行时值）
-    get subtitle() { return { style: subStyle, delayMs: subDelayMs, hasSource: !!subSourceText }; }
+    get subtitle() { return { style: subStyle, delayMs: subDelayMs }; }
   };
 })();
 </script>

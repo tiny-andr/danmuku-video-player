@@ -1,18 +1,21 @@
 {
   "name": "danmuku-video-player",
-  "version": "1.3.6",
+  "version": "2.0.0",
   "private": true,
   "description": "Danmuku Video Player 本地视频 + 弹幕播放器（Tauri 桌面版）",
   "scripts": {
     "dev": "tauri dev",
     "build": "node scripts/tauri.mjs build",
     "test:packaging": "node tests/installer-filename.mjs",
-    "test:audio": "node tests/audio-plan.mjs",
     "test:danmaku": "node tests/danmaku-dedupe.mjs",
     "test:seek": "node tests/danmaku-seek.mjs",
     "test:loop": "node tests/loop-mode.mjs",
     "test:next": "node tests/next-control.mjs",
     "test:folder": "node tests/folder-autoplay.mjs",
+    "test:subtitle": "node tests/subtitle-panel.mjs",
+    "test:lanes": "node tests/native-lanes.mjs",
+    "test:fullscreen": "node tests/mpv-fullscreen.mjs",
+    "test:native": "node tests/native-danmaku.mjs",
     "tauri": "node scripts/tauri.mjs"
   },
   "devDependencies": {
