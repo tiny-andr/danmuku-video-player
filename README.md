@@ -29,6 +29,10 @@ npm run build
 
 安装包文件名会先把空白替换成点号（例如 `Danmuku.Video.Player_2.0.0_x64-setup.exe`），生成的就是适合直接上传 GitHub Release 的资产名；`npm run build -- --no-bundle` 只编 exe，不会改动已有安装包。
 
+## 弹幕文件获取
+
+可以让你的 agent 帮你从 B 站获取指定视频/剧集的弹幕文件，参考仓库的 skill（`SKILL/SKILL_GET_Bilidanmu.md`）；本播放器不提供弹幕文件。
+
 ## 许可证
 
 GPL-3.0-or-later。安装包内含预编译的 mpv（链接 GPL 版 FFmpeg），整包按 GPLv3 分发；第三方组件与对应源码获取方式见 `src-tauri/resources/licenses/THIRD-PARTY.md`。
