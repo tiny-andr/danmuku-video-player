@@ -26,6 +26,8 @@ npm run build
 
 安装包输出到 `src-tauri/target/release/bundle/nsis/`。
 
+安装包文件名会先把空白替换成点号（例如 `Danmuku.Video.Player_2.0.0_x64-setup.exe`），生成的就是适合直接上传 GitHub Release 的资产名；`npm run build -- --no-bundle` 只编 exe，不会改动已有安装包。
+
 ## 许可证
 
 [MIT](LICENSE)
@@ -33,4 +35,3 @@ npm run build
 ## 致谢
 
 - [ArtPlayer](https://github.com/zhw2590582/ArtPlayer) — 播放器内核与弹幕/字幕/音轨插件
-

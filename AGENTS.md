@@ -28,6 +28,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 | `src-tauri/src/transcode.rs` | 音轨转码、字幕抽取兜底、audio/subtitle 双任务槽、Job Object |
 | `src-tauri/src/audio_stream.rs` | 流式音轨：ffmpeg 从 seek 点编 fMP4 写管道，按 fragment 切块交给前端 MSE（pull 模式） |
 | `src-tauri/src/autostart.rs` | 注册表 `Run` 项自启动 |
+| `scripts/tauri.mjs` / `scripts/installer-name.mjs` | Tauri CLI 包装器 + GitHub 合规安装包文件名规则；打包成功后重命名新生成的 NSIS `.exe` |
 
 ## 3. 模块实现
 
@@ -377,6 +378,12 @@ function nextEpisodeIndex(mode, cur, len, rnd)   // 纯函数，可离线单测
 
 控制栏左组（停止、播放/暂停右边）另有手动「下一集」按钮：`mountNextControl()` 插 `#ctlNext`（`.art-control-next`），点击走 `window.__BplayerNextEpisode()`，目标由纯函数 `manualNextIndex(mode, cur, len, rnd)` 决定。与播完自动换集不同，**手动点击在单集循环下也要真的换到下一集**，随机播放沿用「除当前集以外」的挑法；列表只有一集或当前片不在列表里时 `manualNextIndex()` 返回 `-1` 且按钮置灰。可用性来自 `window.__BplayerNextState()`（`playlist.length > 1 && currentEpIndex` 在列表范围内），`refreshNextControl()` 在 `renderPlaylist()` 末尾和 `art.on('control')` 显示控制栏时刷新 —— 只在创建按钮时算一次会一直停在旧状态。置灰时点击仍 `stopPropagation()`，不换集也不穿透触发播放/暂停。
 
+### 3.19 打包脚本（`scripts/`）
+
+- `scripts/tauri.mjs` 是 `@tauri-apps/cli` 的薄包装：`npm run build` 与 `npm run tauri -- build` 都先启动原 CLI，build 成功后才扫描 `src-tauri/target/release/bundle/nsis/`，把本次构建新生成（mtime 不早于启动前 2 秒）的 `.exe` 按 `scripts/installer-name.mjs` 改名。
+- `toGithubInstallerName()` 把空白替换为点号，并要求结果只含 ASCII 字母数字与 `.`、`_`、`-`（不能以点号结尾或含路径分隔符），否则抛错让构建失败。Tauri 2.12.4 没有 installerFilename 配置项，且不能改 `productName`（会改变安装目录/应用元数据），所以只能在 CLI 成功后改名；GitHub Release 上传也会把文件名里的空格替换为点号，本地直接产出同名文件后上传就不再发生二次改名。
+- `npm run test:packaging` 单测 `toGithubInstallerName` 与 `normalizeFreshInstallers`：旧安装包（`--no-bundle` 不新建）原样保留，新生成的带空格安装包被改名，非法文件名被拒。
+
 ## 4. 构建与验证
 
 ```powershell
@@ -401,6 +408,7 @@ Start-Process 'src-tauri\target\release\danmuku-video-player.exe'
 ```powershell
 cargo test --lib                     # Rust 单测 83 条，含合成的 MKV / SUP 端到端、argv 解析
 npm run test:audio                   # 前端选轨决策单测（从 index.html 抠真函数跑，不依赖程序）
+npm run test:packaging               # 打包脚本：GitHub 合规安装包文件名、旧包不被误改
 npm run test:danmaku                 # 同屏重复弹幕去重的单测（同样抠真函数跑）
 npm run test:seek                    # 跳播补场的判据 + 插件几何（seekTo / refit / roll / liveFrac）
 npm run test:loop                    # 循环方式决策（nextEpisodeIndex：三档去向 + 非法输入）
