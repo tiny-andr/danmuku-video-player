@@ -29,6 +29,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 | `src-tauri/src/blocking.rs` | `blocking()`：把阻塞 IO 丢进 spawn_blocking 线程池，命令薄壳统一用它 |
 | `src-tauri/src/open_file.rs` | 从命令行参数/文件关联打开视频：argv 解析、待打开文件 state、`take_open_file` 命令、`bplayer://open-file` 事件 |
 | `src-tauri/src/autostart.rs` | 注册表 `Run` 项自启动 |
+| `scripts/tauri.mjs` / `scripts/installer-name.mjs` | Tauri CLI 包装器 + GitHub 合规安装包文件名规则；打包成功后重命名新生成的 NSIS `.exe` |
 
 ## 3. 模块实现
 
@@ -279,6 +280,12 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 - **头文件改动必须触发重建**：`build.rs` 对 `overlay_core.cpp`、`overlay_api.h`、`overlay_lanes.h` 都发 `cargo:rerun-if-changed`。只改 `overlay_lanes.h` 而漏掉它时，Cargo 不会重新编译 C++ 静态库，exe 会静默留着旧车道逻辑；换新头文件后确认 exe 时间戳变化，必要时 touch `overlay_core.cpp`。
 - **验证**：`npm run test:native` 钉住颜色/样式换算、队列字段、状态同步去重；`npm run test:lanes` 编译 `overlay_lanes.h` 单测（入场定道、窗口滚动沿用、丢弃不冒头、固定/滚动互斥、重复 key）；`npm run test:seek` 覆盖窗口化分支；`npm run test:fullscreen` 覆盖标准全屏、窗口全屏不调原生全屏而走 `bplayer-web-fs` 铺满且不藏 Artplayer 控制栏、i18n 文案。真机冒烟见 `H:\tmp\bplayer-native-exp\notes\` 与 `H:\Project\Bplayer\research\danmaku-native-overlay-implementation.md`（原生标签、普通字幕共存、暂停/拖动/倍速、标准全屏与窗口全屏、禁用回退、静音测试）。
 
+### 3.17 打包脚本（`scripts/`）
+
+- `scripts/tauri.mjs` 是 `@tauri-apps/cli` 的薄包装：`npm run build` 与 `npm run tauri -- build` 都先启动原 CLI，build 成功后才扫描 `src-tauri/target/release/bundle/nsis/`，把本次构建新生成（mtime 不早于启动前 2 秒）的 `.exe` 按 `scripts/installer-name.mjs` 改名。
+- `toGithubInstallerName()` 把空白替换为点号，并要求结果只含 ASCII 字母数字与 `.`、`_`、`-`（不能以点号结尾或含路径分隔符），否则抛错让构建失败。Tauri 2.12.4 没有 installerFilename 配置项，且不能改 `productName`（会改变安装目录/应用元数据），所以只能在 CLI 成功后改名；GitHub Release 上传也会把文件名里的空格替换为点号，本地直接产出同名文件后上传就不再发生二次改名。
+- `npm run test:packaging` 单测 `toGithubInstallerName` 与 `normalizeFreshInstallers`：旧安装包（`--no-bundle` 不新建）原样保留，新生成的带空格安装包被改名，非法文件名被拒。
+
 ## 4. 构建与验证
 
 ```powershell
@@ -316,6 +323,7 @@ npm run test:subtitle   # 字幕面板：无保存/位置/说明，改动与重�
 npm run test:native     # 原生弹幕桥：颜色/样式换算、窗口队列字段、外推时钟同步与去重
 npm run test:lanes      # 原生车道纯 C++ 算法：入场定道、窗口滚动沿用、丢弃不冒头、固定互斥
 npm run test:fullscreen # 标准全屏走 Tauri 原生全屏；窗口全屏走 bplayer-web-fs 铺满程序窗口并重算宿主矩形
+npm run test:packaging  # 打包脚本：GitHub 合规安装包文件名、旧包不被误改
 ```
 
 改了 mpv 的 `ended` → 重播/换集路径后，静态测试不够：用短演示片确认 `replayCurrent()`（`currentTime=0; play()`）能再触发一次 `ended`，且上一部片的 EOF 残留不会误触发下一集。

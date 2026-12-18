@@ -27,6 +27,8 @@ npm run build
 
 安装包输出到 `src-tauri/target/release/bundle/nsis/`。
 
+安装包文件名会先把空白替换成点号（例如 `Danmuku.Video.Player_2.0.0_x64-setup.exe`），生成的就是适合直接上传 GitHub Release 的资产名；`npm run build -- --no-bundle` 只编 exe，不会改动已有安装包。
+
 ## 许可证
 
 GPL-3.0-or-later。安装包内含预编译的 mpv（链接 GPL 版 FFmpeg），整包按 GPLv3 分发；第三方组件与对应源码获取方式见 `src-tauri/resources/licenses/THIRD-PARTY.md`。
