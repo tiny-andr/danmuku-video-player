@@ -1,3 +1,5 @@
+欢迎查看 本播放器的移动版本 [android-danmuku-video-player](https://github.com/tiny-andr/android-danmuku-video-player)
+
 # danmuku-video-player
 
 本地视频弹幕播放器（Danmuku Video Player 桌面版）：打开本机视频，自动加载同名弹幕与字幕一起播放。
