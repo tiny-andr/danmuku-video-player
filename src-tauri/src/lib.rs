@@ -20,6 +20,7 @@ mod ipc;
 mod native_danmaku;
 mod open_file;
 mod proc;
+mod updater;
 
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "m4v", "webm", "mov", "mkv", "avi", "ts", "flv", "wmv", "mpg", "mpeg",
@@ -1512,8 +1513,13 @@ pub fn run() {
             }
         }))
         .manage(open_file::PendingOpen::default())
+        .manage(updater::VerifiedDownload::default())
         .invoke_handler(tauri::generate_handler![
             app_version,
+            updater::updater_check,
+            updater::updater_download,
+            updater::updater_install,
+            updater::updater_open_releases,
             open_file::take_open_file,
             fs_stat,
             pair_danmaku,

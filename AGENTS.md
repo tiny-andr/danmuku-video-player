@@ -29,7 +29,8 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 | `src-tauri/src/blocking.rs` | `blocking()`：把阻塞 IO 丢进 spawn_blocking 线程池，命令薄壳统一用它 |
 | `src-tauri/src/open_file.rs` | 从命令行参数/文件关联打开视频：argv 解析、待打开文件 state、`take_open_file` 命令、`bplayer://open-file` 事件 |
 | `src-tauri/src/autostart.rs` | 注册表 `Run` 项自启动 |
-| `scripts/tauri.mjs` / `scripts/installer-name.mjs` | Tauri CLI 包装器 + GitHub 合规安装包文件名规则；打包成功后重命名新生成的 NSIS `.exe` |
+| `src-tauri/src/updater.rs` | 软件更新：读取 GitHub Release 静态 `latest.json`、下载安装包到临时目录并校验大小 + SHA-256、启动 NSIS 静默安装并重开；`updater_check/download/install/open_releases` 四条命令 |
+| `scripts/tauri.mjs` / `scripts/installer-name.mjs` / `scripts/release-manifest.mjs` | Tauri CLI 包装器 + GitHub 合规安装包文件名规则；打包成功后重命名新生成的 NSIS `.exe`，并生成随 Release 上传的 `latest.json`（版本、更新说明、安装包名/大小/SHA-256/地址） |
 
 ## 3. 模块实现
 
@@ -284,7 +285,17 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 
 - `scripts/tauri.mjs` 是 `@tauri-apps/cli` 的薄包装：`npm run build` 与 `npm run tauri -- build` 都先启动原 CLI，build 成功后才扫描 `src-tauri/target/release/bundle/nsis/`，把本次构建新生成（mtime 不早于启动前 2 秒）的 `.exe` 按 `scripts/installer-name.mjs` 改名。
 - `toGithubInstallerName()` 把空白替换为点号，并要求结果只含 ASCII 字母数字与 `.`、`_`、`-`（不能以点号结尾或含路径分隔符），否则抛错让构建失败。Tauri 2.12.4 没有 installerFilename 配置项，且不能改 `productName`（会改变安装目录/应用元数据），所以只能在 CLI 成功后改名；GitHub Release 上传也会把文件名里的空格替换为点号，本地直接产出同名文件后上传就不再发生二次改名。
-- `npm run test:packaging` 单测 `toGithubInstallerName` 与 `normalizeFreshInstallers`：旧安装包（`--no-bundle` 不新建）原样保留，新生成的带空格安装包被改名，非法文件名被拒。
+- `npm run test:packaging` 单测 `toGithubInstallerName` 与 `normalizeFreshInstallers`：旧安装包（`--no-bundle` 不新建）原样保留，新生成的带空格安装包被改名，非法文件名被拒；同时单测 `release-manifest.mjs` 产出的 `latest.json`（版本、notes、`platforms.windows-x64` 的 name/size/sha256/url，版本不匹配与非法摘要抛错）。
+- 打包脚本在检测到本次新生成的安装包后写 `src-tauri/target/release/bundle/nsis/latest.json`；更新说明取环境变量 `BPLAYER_RELEASE_NOTES`（可空）。发版时 `latest.json` 必须和安装包一起上传到同一个 GitHub Release，否则客户端 `releases/latest/download/latest.json` 会 404。
+
+### 3.18 软件更新（`updater.rs` + 设置页/启动弹窗）
+
+- **清单**：固定 URL `https://github.com/tiny-andr/danmuku-video-player/releases/latest/download/latest.json`（普通 Release 资产，不走 GitHub REST API，避免匿名 60 次/小时限流）。结构为 `{ version, notes, platforms: { "windows-x64": { name, size, sha256, url } } }`，解析也兼容单平台简写 `asset`。`sha256` 与 `size` 是硬门槛：缺失/非法、安装包名不合法或 URL 非 HTTPS 时 `asset_is_verifiable` 为 false，下载命令在发任何请求前就拒绝。
+- **检查**：`updater_check` 走 `blocking()` + ureq（HTTPS/rustls ring，8 s 超时，`try_proxy_from_env`），只返回版本号更高且平台匹配的更新；启动后 1.2 s 自动查一次（`updatePrefs.autoCheck` 为 false 时跳过）。发现新版且版本号不等于 `skippedVersion` 时弹窗显示版本号与更新日志，按钮「立即更新 / 稍后 / 跳过此版本 / ✕」；点「立即更新」才调用 `updater_download` 并顺接 `updater_install`。设置页可手动「检查更新」、查看/重试、切换「跳过此版本/取消跳过」、关闭「启动时自动检查更新」。
+- **下载与校验**：`updater_download` 在 `blocking()` 里流式写 `%TEMP%\bplayer-updater\<asset.name>`，通过 `updater://progress { downloaded, total }` 回传进度；完成后校验字节数等于清单 `size` 且 SHA-256 等于清单 `sha256`，不符就删除半成品并报错。校验通过的路径存进 `VerifiedDownload` state（`updater_install` 只认这份路径，不接受前端传任意 exe）。
+- **安装**：`updater_install` 用 `cmd.exe /c "timeout /t 2 /nobreak >nul & \"<installer>\" /S /R"`（隐藏窗口）启动官方 Tauri NSIS 安装器；`/S` 静默安装、`/R` 安装完自动重开程序，先等 2 s 让当前进程退出释放 exe，随后 `app.exit(0)`。缺摘要时弹窗给「打开发布页」按钮（`updater_open_releases`）。
+- **前端存档**：`bplayer_update`（`UPDATE_PREFS_VER = 1`）只存 `{ autoCheck, skippedVersion, ver }`；旧存档/坏 JSON 回落到 `{ autoCheck: true, skippedVersion: '' }`。跳过只抑制启动弹窗，设置页手动检查仍显示该版本并可更新。
+- `window.__bplayerUpdateDebug` 暴露状态给 `window.Bplayer.update`（CDP 验证用）；`updater_check/download/install/open_releases` 都注册在 `lib.rs` 的 `generate_handler!` 里。
 
 ## 4. 构建与验证
 
@@ -306,10 +317,10 @@ Start-Process 'src-tauri\target\release\danmuku-video-player.exe'
 注意：`document.getElementById('someRange').value` 在面板**没打开过**时读到的是 HTML 初始值，不是运行时配置。验证默认值必须先把面板打开。
 
 ```powershell
-cargo test --lib                     # Rust 单测 41 条（都不需要片源）：argv 解析、文件名/排序、IPC 分发、mpv 启动参数、宿主窗口、原生弹幕清洗
+cargo test --lib                     # Rust 单测 50 条（都不需要片源）：argv 解析、文件名/排序、IPC 分发、mpv 启动参数、宿主窗口、原生弹幕清洗、更新清单/校验
 ```
 
-41 条构成：`lib.rs` 18（文件名规则、自然排序、弹幕配对、64 MB 上限、画面几何参数归一化）、`open_file` 9（argv 解析）、`ipc` 5（消息分类 / 半行切分 / 交错与乱序分发 / 管道路径）、`proc` 2（16 条启动参数、坏参数 spawn 前 Err）、`hostwnd` 2（类名与宽字符串、空句柄）、`blocking` 1、`native_danmaku` 4（默认启用与显式关闭、mode mask、队列清洗/排序/UTF-16、长度上限与控制字符）。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
+50 条构成：`lib.rs` 18（文件名规则、自然排序、弹幕配对、64 MB 上限、画面几何参数归一化）、`open_file` 9（argv 解析）、`ipc` 5（消息分类 / 半行切分 / 交错与乱序分发 / 管道路径）、`proc` 2（16 条启动参数、坏参数 spawn 前 Err）、`hostwnd` 2（类名与宽字符串、空句柄）、`blocking` 1、`native_danmaku` 4（默认启用与显式关闭、mode mask、队列清洗/排序/UTF-16、长度上限与控制字符）、`updater` 9（版本比较、清单解析/拒绝坏字段、缺摘要拒绝且不建目录、HTTP 下载大小+SHA-256 校验与篡改删除、清单 HTTP 读取、安装命令行）。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
 
 前端回归（从 `src/index.html` 抠真函数跑，不启动播放器）：
 
@@ -323,7 +334,8 @@ npm run test:subtitle   # 字幕面板：无保存/位置/说明，改动与重�
 npm run test:native     # 原生弹幕桥：颜色/样式换算、窗口队列字段、外推时钟同步与去重
 npm run test:lanes      # 原生车道纯 C++ 算法：入场定道、窗口滚动沿用、丢弃不冒头、固定互斥
 npm run test:fullscreen # 标准全屏走 Tauri 原生全屏；窗口全屏走 bplayer-web-fs 铺满程序窗口并重算宿主矩形
-npm run test:packaging  # 打包脚本：GitHub 合规安装包文件名、旧包不被误改
+npm run test:packaging  # 打包脚本：GitHub 合规安装包文件名、旧包不被误改、latest.json 生成
+npm run test:updater    # 软件更新 UI 逻辑：更新存档回落、可验证性（缺 SHA/大小/非 https 拒绝）、进度百分比、关键 DOM/命令接线
 ```
 
 改了 mpv 的 `ended` → 重播/换集路径后，静态测试不够：用短演示片确认 `replayCurrent()`（`currentTime=0; play()`）能再触发一次 `ended`，且上一部片的 EOF 残留不会误触发下一集。
@@ -391,7 +403,9 @@ npm run test:packaging  # 打包脚本：GitHub 合规安装包文件名、旧�
 
 **research/ 只归 main**：研究报告只在主工作树 `H:/Project/Bplayer`（固定检出 `main`）里写和提交。**禁止在主工作树里 `git checkout` / `git switch` 到其他分支**；要开发其他分支，另开临时工作树（`git -C H:/Project/Bplayer worktree add H:/Project/Bplayer-<名字> <分支>`），用完删除，别在主目录切分支。此前报告先在 `mpv-engine` 提交、又搬到不存在的 `research-docs` 工作树、最后才回到 `main`，每次切分支 `research/` 都会在目录里消失或被带着走 —— 不要重演。其他分支的工作树不创建、不提交 `research/` 下的文件。
 
-**发版**：GitHub Release / tag / 上传资产要**每轮单独拿同意**，跟 git push 是两个独立的门。版本号要同时改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处。
+**发版**：GitHub Release / tag / 上传资产要**每轮单独拿同意**，跟 git push 是两个独立的门。版本号要同时改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处。发版资产里必须带上打包脚本产出的 `latest.json` 和同版本安装包（`latest.json` 的 `url` 指向同 tag 的安装包；GitHub 资产名空白已转成点号）。
+
+**软件更新不能绕过摘要**：客户端只读可信清单（GitHub Release 固定资产），下载前 `asset_is_verifiable` 必须同时要 64 位 hex SHA-256、`size > 0`、合法安装包名与 HTTPS URL，缺一项就拒绝下载且不落盘；下载后必须同时核对字节数与 SHA-256，不符删除半成品；`updater_install` 只执行 `VerifiedDownload` state 里校验过的路径。install 走 NSIS `/S /R` 并先 `timeout /t 2` 等当前进程退出，不要改回直接覆盖运行中的 exe。`bplayer_update` 存档必须带 `ver` 并白名单回落；跳过版本只抑制启动弹窗，不能连手动检查一起隐藏。
 
 ## 6. 代码风格
 

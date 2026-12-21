@@ -279,6 +279,98 @@
     font-size: 11px; color: var(--muted); line-height: 1.6;
     margin-top: -6px; opacity: .8;
   }
+  /* ---- 软件更新（设置区 + 启动弹窗） ---- */
+  .settings-section {
+    border-top: 1px solid var(--line);
+    padding-top: 14px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .update-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .update-head b { font-size: 13px; letter-spacing: .2px; }
+  .update-head .settings-ver { margin-top: 0; }
+  .update-status { font-size: 12px; color: var(--muted); line-height: 1.65; }
+  .update-status.error, .update-dialog-error { color: #ff9c9c; }
+  .update-dialog-error { font-size: 12px; line-height: 1.65; }
+  .update-dialog-error[hidden] { display: none; }
+  .update-notes {
+    max-height: 160px; overflow-y: auto;
+    white-space: pre-wrap; overflow-wrap: anywhere;
+    font-size: 12px; line-height: 1.7; color: #cfd4e0;
+    background: #161920; border: 1px solid var(--line); border-radius: 8px;
+    padding: 9px 11px;
+  }
+  .update-notes[hidden] { display: none; }
+  .update-notes.update-dialog-notes { max-height: 220px; }
+  .update-notes-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .update-progress { display: flex; flex-direction: column; gap: 6px; }
+  .update-progress[hidden] { display: none; }
+  .update-bar { height: 6px; border-radius: 999px; background: #232733; overflow: hidden; }
+  .update-bar i {
+    display: block; height: 100%; width: 0; border-radius: inherit;
+    background: var(--accent); transition: width .18s linear;
+  }
+  .update-meta {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+    font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .update-meta span:first-child { color: #cfd4e0; }
+  .update-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .upd-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    background: #232733; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 12px; font-size: 12px; font-family: inherit; cursor: pointer;
+    transition: border-color .15s, color .15s, background .15s, opacity .15s;
+  }
+  .upd-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .upd-btn.primary { background: var(--accent); border-color: var(--accent); color: #241018; font-weight: 600; }
+  .upd-btn.primary:hover:not(:disabled) { background: #ff8aab; border-color: #ff8aab; color: #241018; }
+  .upd-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .upd-btn[hidden] { display: none; }
+  .upd-btn:focus-visible, .update-close:focus-visible, .settings-head button:focus-visible, .settings-row input:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  .update-warning {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+    background: rgba(255, 196, 112, .08); border: 1px solid rgba(255, 196, 112, .35);
+    border-radius: 8px; padding: 9px 11px; font-size: 12px; line-height: 1.65; color: #ffd28a;
+  }
+  .update-warning[hidden] { display: none; }
+  .update-mask {
+    position: fixed; inset: 0; z-index: 95;
+    background: rgba(6, 8, 12, .72); backdrop-filter: blur(4px);
+    display: flex; align-items: center; justify-content: center;
+    animation: fade-in .18s ease both;
+  }
+  .update-mask[hidden] { display: none; }
+  .update-modal {
+    width: 480px; max-width: calc(100vw - 40px); max-height: calc(100vh - 56px); overflow-y: auto;
+    background: #1c1f27; border: 1px solid var(--line); border-radius: 14px;
+    padding: 20px 20px 18px; box-shadow: 0 32px 96px -30px rgba(0, 0, 0, .9);
+    display: flex; flex-direction: column; gap: 14px;
+    animation: rise .22s cubic-bezier(.22, .8, .32, 1) both;
+  }
+  .update-title { display: flex; align-items: center; gap: 10px; }
+  .update-icon {
+    width: 34px; height: 34px; border-radius: 10px; flex: none;
+    background: rgba(251, 114, 153, .14); border: 1px solid rgba(251, 114, 153, .35);
+    display: flex; align-items: center; justify-content: center; color: var(--accent);
+  }
+  .update-icon svg { width: 18px; height: 18px; }
+  .update-title-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .update-title-text b { font-size: 15px; letter-spacing: .2px; }
+  .update-title-text span { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .update-title .spacer { flex: 1; }
+  .update-close {
+    background: none; border: 1px solid var(--line); color: var(--muted);
+    border-radius: 6px; width: 26px; height: 26px; cursor: pointer; font-family: inherit;
+  }
+  .update-close:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
+  .update-close:disabled { opacity: .4; cursor: not-allowed; }
+  .update-footer { display: flex; align-items: center; gap: 8px; }
+  .update-footer .spacer { flex: 1; }
+  @media (prefers-reduced-motion: reduce) {
+    .update-mask, .update-modal { animation: none; }
+  }
   .switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
   .switch input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
   /* ---- 弹幕密度滑块（浮窗复用 block-panel 外壳） ---- */
@@ -546,7 +638,68 @@
       <div class="settings-row">
         <label><input type="checkbox" id="optAutostart" /> 开机自动启动</label>
       </div>
-      <div class="settings-ver" id="settingsVer">版本 —</div>
+
+      <div class="settings-section">
+        <div class="update-head">
+          <b>软件更新</b>
+          <span class="settings-ver" id="settingsVer">版本 —</span>
+        </div>
+        <div class="update-status" id="updStatus" aria-live="polite">尚未检查更新</div>
+        <div class="update-notes" id="updNotes" hidden></div>
+        <div class="update-progress" id="updProgress" hidden>
+          <div class="update-bar"><i id="updBar"></i></div>
+          <div class="update-meta">
+            <span id="updProgressText">正在下载…</span>
+            <span id="updProgressBytes"></span>
+          </div>
+        </div>
+        <div class="update-actions">
+          <button type="button" class="upd-btn" id="updCheck">检查更新</button>
+          <button type="button" class="upd-btn primary" id="updInstall" hidden>下载并安装</button>
+          <button type="button" class="upd-btn" id="updSkip" hidden>跳过此版本</button>
+        </div>
+        <div class="settings-row">
+          <label><input type="checkbox" id="optAutoUpdate" checked /> 启动时自动检查更新</label>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="update-mask" id="updateMask" hidden>
+    <div class="update-modal" role="dialog" aria-modal="true" aria-labelledby="updateDialogTitle">
+      <div class="update-title">
+        <span class="update-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+        </span>
+        <div class="update-title-text">
+          <b id="updateDialogTitle">发现新版本</b>
+          <span id="updateDialogVersion">v—</span>
+        </div>
+        <span class="spacer"></span>
+        <button type="button" class="update-close" id="updateClose" title="稍后提醒" aria-label="稍后提醒">✕</button>
+      </div>
+      <div>
+        <div class="update-notes-label">更新内容</div>
+        <div class="update-notes update-dialog-notes" id="updateDialogNotes"></div>
+      </div>
+      <div class="update-warning" id="updateDialogWarning" hidden>
+        <span id="updateDialogWarningText"></span>
+        <button type="button" class="upd-btn" id="updateOpenReleases">打开发布页</button>
+      </div>
+      <div class="update-progress" id="updateDialogProgress" hidden>
+        <div class="update-bar"><i id="updateDialogBar"></i></div>
+        <div class="update-meta">
+          <span id="updateDialogProgressText">正在下载…</span>
+          <span id="updateDialogProgressBytes"></span>
+        </div>
+      </div>
+      <div class="update-dialog-error" id="updateDialogError" role="alert" hidden></div>
+      <div class="update-footer">
+        <button type="button" class="upd-btn" id="updateSkip">跳过此版本</button>
+        <span class="spacer"></span>
+        <button type="button" class="upd-btn" id="updateLater">稍后</button>
+        <button type="button" class="upd-btn primary" id="updateNow">立即更新</button>
+      </div>
     </div>
   </div>
 
@@ -3456,6 +3609,7 @@ var mpvDragTimer = null;
     hideToast(); // 设置页是模态，压在它上面的提示先收掉，免得挡住内容
     closeOtherPanels(''); // 右侧浮窗也收掉，别从模态后面露出来
     $('settingsMask').hidden = false;
+    refreshUpdaterUi();
     invoke('get_autostart').then(function (on) {
       $('optAutostart').checked = !!on;
     }).catch(function () { $('optAutostart').checked = false; });
@@ -3469,7 +3623,9 @@ var mpvDragTimer = null;
     if (ev.target === $('settingsMask')) closeSettings();
   });
   document.addEventListener('keydown', function (ev) {
-    if (ev.key === 'Escape' && !$('settingsMask').hidden) closeSettings();
+    if (ev.key !== 'Escape') return;
+    if (!$('updateMask').hidden) { closeUpdateDialog(); return; }
+    if (!$('settingsMask').hidden) closeSettings();
   });
 
   $('optAutostart').addEventListener('change', function () {
@@ -3480,6 +3636,373 @@ var mpvDragTimer = null;
     }).catch(function (e) {
       $('optAutostart').checked = !want;
       toast('设置开机自启动失败：' + e, 6000);
+    });
+  });
+
+  /* ---- 软件更新 ----
+   * 清单固定从 GitHub Release 的 latest.json 读取（静态资产，不走 REST API）。
+   * 启动自动查一次（可在设置里关掉），发现新版且没被跳过时弹窗展示更新日志；
+   * 用户点「立即更新」才下载。下载由 Rust 校验大小 + SHA-256，通过才启动安装，
+   * 缺摘要直接拒绝。跳过版本与自动检查开关存 bplayer_update，带版本号回落默认值。 */
+  var UPDATE_PREFS_KEY = 'bplayer_update';
+  var UPDATE_PREFS_VER = 1;
+  var updatePrefs = { autoCheck: true, skippedVersion: '' };
+  var updater = {
+    phase: 'idle',
+    update: null,
+    error: '',
+    errorKind: '',
+    progress: { downloaded: 0, total: 0 },
+    checkSeq: 0,
+    flowSeq: 0,
+    dialogOpen: false,
+    currentVersion: ''
+  };
+
+  function normalizeUpdateVersion(v) {
+    return String(v == null ? '' : v).replace(/^\s*v/i, '').trim();
+  }
+
+  function defaultUpdatePrefs() {
+    return { autoCheck: true, skippedVersion: '' };
+  }
+
+  function loadUpdatePrefs(store) {
+    var def = defaultUpdatePrefs();
+    try {
+      var raw = JSON.parse(store.getItem(UPDATE_PREFS_KEY) || 'null');
+      if (!raw || raw.ver !== UPDATE_PREFS_VER) return def;
+      return {
+        autoCheck: raw.autoCheck !== false,
+        skippedVersion: normalizeUpdateVersion(raw.skippedVersion)
+      };
+    } catch (e) { return def; }
+  }
+
+  function saveUpdatePrefs(prefs, store) {
+    try {
+      store.setItem(UPDATE_PREFS_KEY, JSON.stringify({
+        autoCheck: prefs.autoCheck !== false,
+        skippedVersion: normalizeUpdateVersion(prefs.skippedVersion),
+        ver: UPDATE_PREFS_VER
+      }));
+    } catch (e) { /* 隐私模式等场景下忽略 */ }
+  }
+
+  function isUpdateAssetVerifiable(asset) {
+    if (!asset) return false;
+    var sha = String(asset.sha256 || '').trim();
+    var name = String(asset.name || '');
+    var url = String(asset.url || '');
+    return /^[0-9a-fA-F]{64}$/.test(sha)
+      && typeof asset.size === 'number' && isFinite(asset.size) && asset.size > 0
+      && name.indexOf('/') < 0 && name.indexOf('\\') < 0 && name.indexOf('..') < 0
+      && /^Danmuku\.Video\.Player_.+_x64-setup\.exe$/.test(name)
+      && /^https:\/\//i.test(url);
+  }
+
+  function updatePercent(done, total) {
+    if (!(total > 0)) return 0;
+    var p = Math.floor((Number(done) || 0) * 100 / total);
+    return Math.max(0, Math.min(100, p));
+  }
+
+  function updaterBusy() {
+    return updater.phase === 'checking' || updater.phase === 'downloading'
+      || updater.phase === 'verifying' || updater.phase === 'installing';
+  }
+
+  function updaterSkipped() {
+    return !!(updater.update && updatePrefs.skippedVersion === normalizeUpdateVersion(updater.update.version));
+  }
+
+  function updaterStatusText() {
+    var u = updater.update;
+    if (updater.phase === 'idle') return updatePrefs.autoCheck === false ? '启动时自动检查已关闭，可手动检查更新。' : '尚未检查更新';
+    if (updater.phase === 'checking') return '正在检查更新…';
+    if (updater.phase === 'uptodate') return '当前已是最新版本';
+    if (updater.phase === 'available') {
+      if (!u) return '当前已是最新版本';
+      var v = normalizeUpdateVersion(u.version);
+      if (!isUpdateAssetVerifiable(u.asset)) {
+        return '发现新版本 v' + v + '，但安装包缺少 SHA-256 摘要或大小信息，已拒绝自动下载。请前往 GitHub Releases 手动下载。';
+      }
+      if (updaterSkipped()) return '发现新版本 v' + v + '（已跳过启动提示，仍可在此更新）。';
+      return '发现新版本 v' + v + '，可下载并安装。';
+    }
+    if (updater.phase === 'downloading') return '正在下载 v' + (u ? normalizeUpdateVersion(u.version) : '') + ' 安装包…';
+    if (updater.phase === 'verifying') return '下载完成，正在校验安装包大小和 SHA-256…';
+    if (updater.phase === 'installing') return '校验通过，正在启动安装程序；程序将退出并在安装完成后自动重新打开。';
+    if (updater.phase === 'error') {
+      var msg = updater.error || '未知错误';
+      if (updater.errorKind === 'check') return '检查更新失败：' + msg;
+      if (updater.errorKind === 'install') return '启动安装程序失败：' + msg;
+      return '更新失败：' + msg;
+    }
+    return '';
+  }
+
+  function updaterProgressText() {
+    var p = updater.progress || {};
+    if (updater.phase === 'verifying') return '正在校验大小和 SHA-256…';
+    if (updater.phase === 'downloading') return '正在下载 ' + updatePercent(p.downloaded, p.total) + '%';
+    return '';
+  }
+
+  function updaterProgressBytes() {
+    var p = updater.progress || {};
+    var total = Number(p.total) || (updater.update && updater.update.asset ? Number(updater.update.asset.size) || 0 : 0);
+    var done = Number(p.downloaded) || 0;
+    if (updater.phase === 'verifying') return total > 0 ? fmtBytes(total) : '';
+    if (total > 0) return fmtBytes(done) + ' / ' + fmtBytes(total);
+    return done > 0 ? fmtBytes(done) : '';
+  }
+
+  function renderUpdaterProgress(boxId, barId, textId, bytesId) {
+    var show = updater.phase === 'downloading' || updater.phase === 'verifying';
+    $(boxId).hidden = !show;
+    if (!show) return;
+    var p = updater.progress || {};
+    var pct = updater.phase === 'verifying' ? 100 : updatePercent(p.downloaded, p.total);
+    $(barId).style.width = pct + '%';
+    $(textId).textContent = updaterProgressText();
+    $(bytesId).textContent = updaterProgressBytes();
+  }
+
+  function refreshUpdaterUi() {
+    var u = updater.update;
+    var version = u ? normalizeUpdateVersion(u.version) : '';
+    var verifiable = !!(u && isUpdateAssetVerifiable(u.asset));
+    var busy = updaterBusy();
+    var skipped = updaterSkipped();
+
+    var statusEl = $('updStatus');
+    statusEl.textContent = updaterStatusText();
+    statusEl.classList.toggle('error', updater.phase === 'error');
+    var notes = u && u.notes ? String(u.notes) : '';
+    var showNotes = !!u && !!notes && updater.phase !== 'checking';
+    var updNotes = $('updNotes');
+    updNotes.hidden = !showNotes;
+    updNotes.textContent = showNotes ? notes : '';
+    renderUpdaterProgress('updProgress', 'updBar', 'updProgressText', 'updProgressBytes');
+
+    var checkBtn = $('updCheck');
+    checkBtn.disabled = busy;
+    checkBtn.textContent = updater.phase === 'checking' ? '检查中…' : '检查更新';
+    var installBtn = $('updInstall');
+    var showUpdate = !!u && updater.phase !== 'uptodate';
+    installBtn.hidden = !showUpdate;
+    installBtn.disabled = !verifiable || busy;
+    if (updater.phase === 'downloading') installBtn.textContent = '下载中…';
+    else if (updater.phase === 'verifying') installBtn.textContent = '校验中…';
+    else if (updater.phase === 'installing') installBtn.textContent = '安装中…';
+    else if (updater.phase === 'error' && updater.errorKind !== 'check') installBtn.textContent = '重试下载';
+    else installBtn.textContent = '下载并安装';
+    var skipBtn = $('updSkip');
+    skipBtn.hidden = !showUpdate;
+    skipBtn.textContent = skipped ? '取消跳过' : '跳过此版本';
+    skipBtn.disabled = busy || !u;
+    $('optAutoUpdate').checked = updatePrefs.autoCheck !== false;
+
+    var mask = $('updateMask');
+    if (!updater.dialogOpen || !u) {
+      mask.hidden = true;
+      return;
+    }
+    mask.hidden = false;
+    $('updateDialogVersion').textContent = 'v' + version + (updater.currentVersion ? ' · 当前 v' + normalizeUpdateVersion(updater.currentVersion) : '');
+    var dialogNotes = $('updateDialogNotes');
+    dialogNotes.textContent = notes || '该版本没有填写更新说明。';
+    var warning = $('updateDialogWarning');
+    warning.hidden = verifiable;
+    $('updateDialogWarningText').textContent = verifiable ? '' : '该版本安装包缺少 SHA-256 摘要或大小信息，已拒绝自动下载。请前往 GitHub Releases 手动下载。';
+    renderUpdaterProgress('updateDialogProgress', 'updateDialogBar', 'updateDialogProgressText', 'updateDialogProgressBytes');
+    var errEl = $('updateDialogError');
+    var dialogError = updater.phase === 'error' && updater.errorKind !== 'check' ? (updater.error || '未知错误') : '';
+    errEl.hidden = !dialogError;
+    errEl.textContent = dialogError;
+    var nowBtn = $('updateNow');
+    nowBtn.disabled = !verifiable || busy;
+    if (updater.phase === 'downloading') nowBtn.textContent = '下载中…';
+    else if (updater.phase === 'verifying') nowBtn.textContent = '校验中…';
+    else if (updater.phase === 'installing') nowBtn.textContent = '正在安装…';
+    else if (dialogError) nowBtn.textContent = '重试更新';
+    else nowBtn.textContent = '立即更新';
+    $('updateSkip').disabled = busy;
+    $('updateLater').disabled = busy;
+    $('updateClose').disabled = busy;
+  }
+
+  function openUpdateDialog() {
+    if (!updater.update) return;
+    updater.dialogOpen = true;
+    updater.error = '';
+    updater.errorKind = '';
+    refreshUpdaterUi();
+    try { $('updateNow').focus(); } catch (e) { }
+  }
+
+  function closeUpdateDialog() {
+    if (updaterBusy()) return;
+    updater.dialogOpen = false;
+    refreshUpdaterUi();
+  }
+
+  function toggleSkipVersion(fromDialog) {
+    if (!updater.update || updaterBusy()) return;
+    var v = normalizeUpdateVersion(updater.update.version);
+    if (updatePrefs.skippedVersion === v) {
+      updatePrefs.skippedVersion = '';
+      saveUpdatePrefs(updatePrefs, localStorage);
+      toast('已取消跳过 v' + v);
+    } else {
+      updatePrefs.skippedVersion = v;
+      saveUpdatePrefs(updatePrefs, localStorage);
+      if (fromDialog) updater.dialogOpen = false;
+      toast('已跳过 v' + v + '，启动时不再提示');
+    }
+    refreshUpdaterUi();
+  }
+
+  function checkForUpdate(manual) {
+    if (updaterBusy()) return;
+    var seq = ++updater.checkSeq;
+    updater.phase = 'checking';
+    updater.error = '';
+    updater.errorKind = '';
+    refreshUpdaterUi();
+    invoke('updater_check').then(function (found) {
+      if (seq !== updater.checkSeq) return;
+      if (found && found.version) {
+        found.version = normalizeUpdateVersion(found.version);
+        updater.update = found;
+        updater.phase = 'available';
+        updater.error = '';
+        updater.errorKind = '';
+        updater.progress = { downloaded: 0, total: (found.asset && Number(found.asset.size)) || 0 };
+        var skipped = updaterSkipped();
+        if (!manual && !skipped) openUpdateDialog();
+        else refreshUpdaterUi();
+        if (manual) toast(skipped ? '发现新版本 v' + found.version + '（已跳过启动提示）' : '发现新版本 v' + found.version);
+      } else {
+        updater.update = null;
+        updater.phase = 'uptodate';
+        updater.error = '';
+        updater.errorKind = '';
+        updater.progress = { downloaded: 0, total: 0 };
+        refreshUpdaterUi();
+        if (manual) toast('当前已是最新版本');
+      }
+    }).catch(function (err) {
+      if (seq !== updater.checkSeq) return;
+      updater.phase = 'error';
+      updater.errorKind = 'check';
+      updater.error = String(err && err.message ? err.message : err);
+      refreshUpdaterUi();
+      if (manual) toast('检查更新失败：' + clipName(updater.error, 60), 7000);
+    });
+  }
+
+  function startUpdateFlow() {
+    if (!updater.update || updaterBusy()) return;
+    var asset = updater.update.asset;
+    if (!isUpdateAssetVerifiable(asset)) {
+      updater.errorKind = 'verify';
+      updater.error = '该版本安装包缺少 SHA-256 摘要或大小信息，已拒绝自动下载。';
+      refreshUpdaterUi();
+      return;
+    }
+    var seq = ++updater.flowSeq;
+    var stage = 'download';
+    updater.phase = 'downloading';
+    updater.error = '';
+    updater.errorKind = '';
+    updater.progress = { downloaded: 0, total: Number(asset.size) || 0 };
+    refreshUpdaterUi();
+    invoke('updater_download', { asset: asset }).then(function () {
+      if (seq !== updater.flowSeq) return;
+      stage = 'install';
+      updater.phase = 'installing';
+      updater.progress.downloaded = updater.progress.total || updater.progress.downloaded;
+      refreshUpdaterUi();
+      return invoke('updater_install');
+    }).catch(function (err) {
+      if (seq !== updater.flowSeq) return;
+      updater.phase = 'error';
+      updater.errorKind = stage === 'install' ? 'install' : 'download';
+      updater.error = String(err && err.message ? err.message : err);
+      refreshUpdaterUi();
+      if (!updater.dialogOpen) {
+        toast((stage === 'install' ? '启动安装程序失败：' : '更新失败：') + clipName(updater.error, 60), 8000);
+      }
+    });
+  }
+
+  function bindUpdaterEvents() {
+    try {
+      T.event.listen('updater://progress', function (ev) {
+        var p = ev && ev.payload ? ev.payload : ev;
+        if (!p || (updater.phase !== 'downloading' && updater.phase !== 'verifying')) return;
+        var total = Number(p.total) || 0;
+        if (!(total > 0) && updater.update && updater.update.asset) total = Number(updater.update.asset.size) || 0;
+        updater.progress.downloaded = Number(p.downloaded) || 0;
+        updater.progress.total = total;
+        if (total > 0 && updater.progress.downloaded >= total) updater.phase = 'verifying';
+        refreshUpdaterUi();
+      }).catch(function () { });
+    } catch (e) { /* 老后端没有事件通道：命令本身仍会返回 */ }
+  }
+
+  function scheduleStartupUpdateCheck() {
+    if (updatePrefs.autoCheck === false) return;
+    setTimeout(function () {
+      if (updater.phase !== 'idle' || updaterBusy() || updater.dialogOpen) return;
+      checkForUpdate(false);
+    }, 1200);
+  }
+
+  window.__bplayerUpdateDebug = function () {
+    return {
+      phase: updater.phase,
+      update: updater.update,
+      error: updater.error,
+      errorKind: updater.errorKind,
+      progress: updater.progress,
+      prefs: updatePrefs
+    };
+  };
+  try { updatePrefs = loadUpdatePrefs(localStorage); } catch (e) { updatePrefs = defaultUpdatePrefs(); }
+  bindUpdaterEvents();
+  $('optAutoUpdate').addEventListener('change', function () {
+    updatePrefs.autoCheck = this.checked === true;
+    saveUpdatePrefs(updatePrefs, localStorage);
+    toast(updatePrefs.autoCheck ? '已开启启动时自动检查更新' : '已关闭启动时自动检查更新');
+  });
+  $('updCheck').addEventListener('click', function () { checkForUpdate(true); });
+  $('updInstall').addEventListener('click', startUpdateFlow);
+  $('updSkip').addEventListener('click', function () { toggleSkipVersion(false); });
+  $('updateNow').addEventListener('click', startUpdateFlow);
+  $('updateSkip').addEventListener('click', function () { toggleSkipVersion(true); });
+  $('updateClose').addEventListener('click', closeUpdateDialog);
+  $('updateLater').addEventListener('click', closeUpdateDialog);
+  $('updateMask').addEventListener('click', function (ev) {
+    if (ev.target === $('updateMask')) closeUpdateDialog();
+  });
+  $('updateMask').addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Tab') return;
+    var all = $('updateMask').querySelectorAll('button');
+    var focusable = [];
+    for (var i = 0; i < all.length; i++) {
+      if (!all[i].disabled && all[i].offsetParent !== null) focusable.push(all[i]);
+    }
+    if (!focusable.length) return;
+    var first = focusable[0], last = focusable[focusable.length - 1];
+    if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+    else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+  });
+  $('updateOpenReleases').addEventListener('click', function () {
+    invoke('updater_open_releases').catch(function (e) {
+      toast('打开发布页失败：' + clipName(String(e), 60), 6000);
     });
   });
 
@@ -3687,11 +4210,14 @@ var mpvDragTimer = null;
         invoke('app_version').then(function (v) {
           // 后端可能给 "1.2.6"，也可能哪天带上 "v" 前缀；统一归一，别显示出 "vv1.2.6"
           var s = String(v || '').replace(/^\s*v/i, '').trim();
+          updater.currentVersion = s;
           el.textContent = '版本 ' + (s ? 'v' + s : '—');
+          refreshUpdaterUi();
         }).catch(function () { /* 命令未注册 / 调用失败：保持占位 */ });
       } catch (e) { /* 同上：绝不让版本号拖垮设置页 */ }
     }
     loadAppVersion();
+    scheduleStartupUpdateCheck();
 
     // ---- mpv track-list 变化 → 重建字幕/音轨菜单（P2）----
     // 换片、sub-auto=fuzzy 拉起外挂轨、换轨都会让 mpv 推 track-list property-change，
@@ -3724,7 +4250,10 @@ var mpvDragTimer = null;
     get dedupe() { return dedupeOnScreen; },
     get dedupeSpan() { return danmakuOnScreenSeconds(); },
     // 字幕样式/延时诊断：DevTools 里直接看运行时状态（面板控件的 DOM 值不等于运行时值）
-    get subtitle() { return { style: subStyle, delayMs: subDelayMs }; }
+    get subtitle() { return { style: subStyle, delayMs: subDelayMs }; },
+    get update() {
+      return window.__bplayerUpdateDebug ? window.__bplayerUpdateDebug() : null;
+    }
   };
 })();
 </script>
