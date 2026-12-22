@@ -76,5 +76,7 @@ pub fn get_autostart() -> bool {
 
 #[tauri::command]
 pub fn set_autostart(enable: bool) -> Result<bool, String> {
+    // 测试模式禁止写 HKCU Run 键：自动化跑一遍不能改掉用户的开机启动配置。
+    crate::testmode::guard("set_autostart")?;
     set(enable)
 }

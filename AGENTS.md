@@ -9,7 +9,7 @@
 Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML 与字幕一起播。
 
 - 前端**没有构建步骤**：`src/index.html` 是唯一入口，CSS 与 JS 全部内联，`src/vendor/` 下的 Artplayer 与两个插件是本地化副本，不走 CDN。
-- 后端是 Rust，9 个文件（`lib.rs` + 7 个模块 + `main.rs`）：**没有转码/解析模块** —— 解码、渲染、字幕全交给 `mpv.exe` 子进程，Rust 侧只做 mpv 进程 / JSON IPC / Win32 宿主子窗口，以及文件系统与注册表命令的薄封装。弹幕的原生覆盖层是 C++/D3D11/D2D/DirectComposition，由 `native_danmaku.rs` 通过 C ABI 管理。
+- 后端是 Rust，12 个文件（`lib.rs` + 10 个模块 + `main.rs`）：**没有转码/解析模块** —— 解码、渲染、字幕全交给 `mpv.exe` 子进程，Rust 侧只做 mpv 进程 / JSON IPC / Win32 宿主子窗口，以及文件系统、注册表命令与测试控制面的薄封装。弹幕的原生覆盖层是 C++/D3D11/D2D/DirectComposition，由 `native_danmaku.rs` 通过 C ABI 管理。
 
 ## 2. 代码地图
 
@@ -31,6 +31,10 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 | `src-tauri/src/autostart.rs` | 注册表 `Run` 项自启动 |
 | `src-tauri/src/updater.rs` | 软件更新：读取 GitHub Release 静态 `latest.json`、下载安装包到临时目录并校验大小 + SHA-256、启动 NSIS 静默安装并重开；`updater_check/download/install/open_releases` 四条命令 |
 | `scripts/tauri.mjs` / `scripts/installer-name.mjs` / `scripts/release-manifest.mjs` | Tauri CLI 包装器 + GitHub 合规安装包文件名规则；打包成功后重命名新生成的 NSIS `.exe`，并生成随 Release 上传的 `latest.json`（版本、更新说明、安装包名/大小/SHA-256/地址） |
+| `src-tauri/src/testmode.rs` | 测试口子策略层：环境变量解析（默认关、半配置整体禁用的 fail-closed）、受门控命令 guard（updater 四条 / `set_autostart` / `reveal_path` / `pick_video` / `pick_folder`）、路径脱敏、`media_id`、`ready_action` 窗口策略、测试模式单实例旁路、`info_for` 握手信息 |
+| `src-tauri/src/testctl.rs` | 仅回环 HTTP 控制面（`std::net` 手写、`127.0.0.1:0`、Host/Bearer/Content-Length/并发上限校验、discovery 原子写删）+ `PendingRpc` / `RpcCore` / `TauriControl` RPC 桥、`TestRuntime`、`/v1/shutdown` 收敛 |
+| `tests/fixtures/mock-mpv.mjs` + `tests/helpers/test-app.mjs` | 测试模式协议级 mock mpv（Node 命名管道 JSON IPC，由 Job Object 兜底回收）；测试启动器（隔离 runDir / WebView2 user data、discovery/uiReady 等待、`raw`/`rpc`/`shutdown`/`cleanup`、可选 CDP 端口） |
+| `tests/mock-mpv.mjs` / `tests/test-mode-gate.mjs` / `tests/test-ids.mjs` / `tests/test-mode-e2e.mjs` / `tests/test-mode-focus.mjs` / `tests/playwright-smoke.mjs` / `tests/run-regression.mjs` | 测试口子验收：mock 协议自测、前端门控与生产一致性静态门、DOM testid/aria、回环 HTTP/RPC 端到端、不抢焦点、可选 Playwright CDP 冒烟、Node 回归汇总 |
 
 ## 3. 模块实现
 
@@ -317,10 +321,10 @@ Start-Process 'src-tauri\target\release\danmuku-video-player.exe'
 注意：`document.getElementById('someRange').value` 在面板**没打开过**时读到的是 HTML 初始值，不是运行时配置。验证默认值必须先把面板打开。
 
 ```powershell
-cargo test --lib                     # Rust 单测 50 条（都不需要片源）：argv 解析、文件名/排序、IPC 分发、mpv 启动参数、宿主窗口、原生弹幕清洗、更新清单/校验
+cargo test --lib                     # Rust 单测 77 条（都不需要片源）：原有 50 条 + testmode 13 + testctl 13 + proc 新增 1
 ```
 
-50 条构成：`lib.rs` 18（文件名规则、自然排序、弹幕配对、64 MB 上限、画面几何参数归一化）、`open_file` 9（argv 解析）、`ipc` 5（消息分类 / 半行切分 / 交错与乱序分发 / 管道路径）、`proc` 2（16 条启动参数、坏参数 spawn 前 Err）、`hostwnd` 2（类名与宽字符串、空句柄）、`blocking` 1、`native_danmaku` 4（默认启用与显式关闭、mode mask、队列清洗/排序/UTF-16、长度上限与控制字符）、`updater` 9（版本比较、清单解析/拒绝坏字段、缺摘要拒绝且不建目录、HTTP 下载大小+SHA-256 校验与篡改删除、清单 HTTP 读取、安装命令行）。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
+77 条构成：原 50 条（`lib.rs` 18、`open_file` 9、`ipc` 5、`proc` 原 2、`hostwnd` 2、`blocking` 1、`native_danmaku` 4、`updater` 9）+ 测试口子 27 条：`testmode` 13（默认关/缺 token/坏 token/HTTP 缺绝对 discovery/全部启用/缺 mock 只禁止 mpv/guard 门控/media_id 稳定不透明/路径脱敏/info 不含 token/ready_action 与单实例三态）、`testctl` 13（Bearer、Host、体积/chunked、路由与方法、RPC 结果与错误映射、discovery 原子写删、并发上限 16、PendingRpc 投递/取消/迟到忽略/shutdown 排空 E_SHUTDOWN、rpc 未就绪 409、mpv 错误码脱敏）、`proc` 新增 1（spawn_with_args 把 mock 脚本参数排在 16 条 mpv 参数之前）。**没有需要片源或真 mpv 的单测**：真实播放链路靠 `tmp/` 下的探针实跑（见 `research/mpv-p1-rust.md` §7 / `mpv-p2-rust.md` §4，探针不入库）。
 
 前端回归（从 `src/index.html` 抠真函数跑，不启动播放器）：
 
@@ -338,11 +342,27 @@ npm run test:packaging  # 打包脚本：GitHub 合规安装包文件名、旧�
 npm run test:updater    # 软件更新 UI 逻辑：更新存档回落、可验证性（缺 SHA/大小/非 https 拒绝）、进度百分比、关键 DOM/命令接线
 ```
 
+测试口子验收（先 `cargo build --manifest-path src-tauri/Cargo.toml` 生成 debug exe；mock 不启动真 mpv，资源目录按 README 需已 `scripts/fetch-mpv.ps1` 或已复制 mpv 运行时）：
+
+```powershell
+npm run test:gate        # 前端测试模式门控 + 生产一致性静态门（配置未变/无网络框架依赖/文档存在）
+npm run test:ids         # DOM data-testid 清单/唯一性/动态挂载片段/aria
+npm run test:mock-mpv    # mock mpv JSON IPC 协议自测
+npm run test:e2e         # 回环 HTTP/RPC 端到端 13 组：鉴权/打开/播放/点击/门控/脱敏/并发/清理
+npm run test:focus       # 不抢焦点/hidden 模式/前台 HWND 与光标不动
+npm run test:playwright  # 可选 Playwright connectOverCDP DOM 冒烟（playwright-core 仅连 WebView2 CDP，不下载浏览器）
+npm run test:regression  # 既有 11 个 Node 回归 + test-mode-gate/test-ids/mock-mpv 顺序汇总（native-lanes 需 MSVC）
+```
+
+测试口子用法、HTTP/RPC 契约、环境变量、快照字段、mock 边界见 `docs/testing.md`。
+
 改了 mpv 的 `ended` → 重播/换集路径后，静态测试不够：用短演示片确认 `replayCurrent()`（`currentTime=0; play()`）能再触发一次 `ended`，且上一部片的 EOF 残留不会误触发下一集。
 
 前端那批「从 `index.html` 抠真函数跑」的脚本在 `H:\tmp\bplayer-audit\`（临时资产，系统清理可能删掉）；`tests/mpv-fullscreen.mjs` 已把全屏桥回归纳入仓库（标准全屏、窗口全屏、Esc、i18n 文案）。改前端后至少跑 `npm run test:fullscreen`、`syntax-check.mjs` + `node --check src/native-player.js`。
 
 ## 5. 硬性约束（都是踩过的坑）
+
+**测试口子默认关、fail-closed、无生产副作用、必须脱敏**：`BPLAYER_TEST_MODE` 只有精确 `"1"` 且 `BPLAYER_TEST_TOKEN` 合法（`^[A-Za-z0-9_-]{32,128}$`）才启用；`BPLAYER_TEST_HTTP=1` 时 discovery 必须是绝对路径，否则整体禁用（不能出现策略门开了 HTTP 没开或反向的半启用）。HTTP 只能绑 `127.0.0.1:0`，校验 Host 回环 + Bearer 恒定时间比较，禁 CORS、单请求短连接、头 ≤8 KB、体 ≤64 KB、超时 15 s、并发 ≤16；日志只记方法/路由模板/状态码。测试响应/快照/错误/`invokeGuarded` 返回**不得**包含真实路径、片名、用户名、媒体标题、`diag` 原文；快照只给 `mediaId`（`m_`+12 hex）与通用文案。受门控命令（`updater_check/download/install/open_releases`、`set_autostart`、`reveal_path`、`pick_video`、`pick_folder`）在测试模式一律 `E_TEST_BLOCKED`，`get_autostart` 不拦；`updater.rs` / `autostart.rs` / `lib.rs` 新增任何带生产副作用的命令都必须先接 `testmode::guard`。测试模式跳过单实例互斥（`single_instance_enabled` = `!enabled`）仅为并行 E2E，生产必须保持官方插件第一个注册；`ui_ready`/800 ms 兜底按 `ready_action`：生产 `Focus` 不变，测试默认 `SW_SHOWNOACTIVATE` 不抢焦点，`BPLAYER_TEST_HIDDEN=1` 始终不显示。前端只有 `test_mode_info` 握手（enabled+protocol 1+features 含 `http-rpc`）通过才安装 `window.Bplayer.test` 与 `bplayer://test-rpc` 监听，且该安装只允许出现在 `enableTestMode` 内；测试模式不排启动自动更新检查。mock mpv 只在 `BPLAYER_TEST_NODE` + `BPLAYER_TEST_MPV_MOCK` 都存在时由测试专用分支启动（`proc::spawn_with_args`，仍绑 Job Object），缺失时 `mpv_init` 报 `E_TEST_MOCK_MISSING`，**绝不回退真实 mpv**，也不污染 `resolve_mpv` 生产顺序。`tauri.conf.json` / `capabilities/default.json` / `src/vendor/*` / `Cargo.toml` 依赖不得为测试口子改动；**禁止**把 `--remote-debugging-port` 写进任何生产配置或启动路径（只允许测试启动器经 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 按次传空闲回环端口）。测试产物只能写隔离 runDir：`WEBVIEW2_USER_DATA_FOLDER`、discovery、mock pidfile、夹具都放临时目录，测试结束清理自己启动的进程与目录。
 
 **作用域**：`index.html` 是一个大 IIFE，但内部有二级块作用域——`createPlayer` 在 2 空格缩进，播放器相关逻辑（字幕/音轨菜单、`desktopLoadVideo`、`stopPlayback`）在 4 空格缩进的块里。**块内的函数声明不会外泄**，从外层调用会 `ReferenceError`。要跨层用，就显式挪到外层或挂到对象上。
 **反过来也一样：内层能读外层，外层读不到内层**（2026-11-19 实测踩到）。给「播放器侧（4 空格块）」加状态变量时，如果外层 `mpvOpenVideoAsync`（2 空格）也要读写它，声明必须放在**外层**（跟 `var mpvFitKey` 一起），否则一开会弹 `ReferenceError: xxx is not defined` 的 toast、视频打不开且界面回空态 —— 而 `syntax-check.mjs` 只查语法、**查不出这种运行时作用域错误**，必须真跑一次打开视频才能发现。

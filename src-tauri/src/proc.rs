@@ -11,6 +11,7 @@
 // - 用户强杀宿主（任务管理器 / 崩溃）时窗口事件回调根本不执行，只有内核级
 //   `KILL_ON_JOB_CLOSE` 能保证 mpv 不变成孤儿继续占音频设备。
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -136,6 +137,14 @@ pub fn mpv_args(host_hwnd: isize, pipe_name: &str) -> Vec<String> {
     ]
 }
 
+/// 拼出子进程完整参数：测试 mock 的入口参数（脚本路径）排在 mpv 固定参数之前。
+/// 抽成纯函数便于单测参数顺序（node.exe <script> --wid=... --input-ipc-server=...）。
+pub fn spawn_args(leading: &[OsString], host_hwnd: isize, pipe_name: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = leading.to_vec();
+    args.extend(mpv_args(host_hwnd, pipe_name).into_iter().map(OsString::from));
+    args
+}
+
 /// 一个活着的 mpv 进程。IPC 连接不在这里持有（由 lib.rs 的 state 统一管），
 /// 但 `kill()` 需要它来先发 `quit`，所以以参数形式传入。
 pub struct MpvProc {
@@ -146,14 +155,25 @@ pub struct MpvProc {
 impl MpvProc {
     /// 拉起 mpv 并绑进 Job Object。
     pub fn spawn(host_hwnd: isize, pipe_name: &str, mpv_exe: &Path) -> Result<Self, String> {
+        Self::spawn_with_args(host_hwnd, pipe_name, mpv_exe, &[])
+    }
+
+    /// 通用形态：`leading` 非空时用于测试模式启动 Node mock mpv（node.exe + 脚本路径 + 同一套
+    /// mpv 参数）。Job Object 同样覆盖 mock 进程，宿主被强杀时不会留下孤儿 node。
+    pub fn spawn_with_args(
+        host_hwnd: isize,
+        pipe_name: &str,
+        exe: &Path,
+        leading: &[OsString],
+    ) -> Result<Self, String> {
         if host_hwnd == 0 {
             return Err("启动 mpv 前没有宿主窗口 HWND".to_string());
         }
-        if !mpv_exe.is_file() {
-            return Err(format!("mpv.exe 不存在：{}", mpv_exe.display()));
+        if !exe.is_file() {
+            return Err(format!("mpv.exe 不存在：{}", exe.display()));
         }
-        let mut cmd = hidden_command(mpv_exe);
-        cmd.args(mpv_args(host_hwnd, pipe_name));
+        let mut cmd = hidden_command(exe);
+        cmd.args(spawn_args(leading, host_hwnd, pipe_name));
         // mpv.exe 是 GUI 子系统程序，不写 stdout（要从它拿输出得用同目录的 mpv.com）；
         // 这里仍显式把三个标准句柄置空，避免子进程继承应用进程的管道句柄。
         cmd.stdin(Stdio::null())
@@ -161,7 +181,7 @@ impl MpvProc {
             .stderr(Stdio::null());
         let child = cmd
             .spawn()
-            .map_err(|e| format!("启动 mpv 失败（{}）：{e}", mpv_exe.display()))?;
+            .map_err(|e| format!("启动 mpv 失败（{}）：{e}", exe.display()))?;
         let pid = child.id();
         #[cfg(windows)]
         if !job::assign(&child) {
@@ -283,5 +303,20 @@ mod tests {
         let bogus = std::path::Path::new("Z:\\definitely\\missing\\mpv.exe");
         assert!(MpvProc::spawn(0, "p", bogus).is_err());
         assert!(MpvProc::spawn(0x1234, "p", bogus).is_err());
+        assert!(MpvProc::spawn_with_args(0, "p", bogus, &[]).is_err());
+        assert!(MpvProc::spawn_with_args(0x1234, "p", bogus, &[]).is_err());
+    }
+
+    #[test]
+    fn spawn_with_args_prepends_script_before_mpv_args() {
+        let leading = vec![std::ffi::OsString::from("mock-mpv.mjs")];
+        let args = spawn_args(&leading, 0x1234, "bplayer-mpv-test");
+        assert_eq!(args[0], std::ffi::OsString::from("mock-mpv.mjs"));
+        assert_eq!(args[1], std::ffi::OsString::from("--wid=4660"));
+        assert_eq!(
+            args[2],
+            std::ffi::OsString::from(r"--input-ipc-server=\\.\pipe\bplayer-mpv-test")
+        );
+        assert_eq!(args.len(), 17, "1 个脚本入口 + 16 个 mpv 参数");
     }
 }

@@ -17,9 +17,17 @@
     "test:fullscreen": "node tests/mpv-fullscreen.mjs",
     "test:native": "node tests/native-danmaku.mjs",
     "test:updater": "node tests/updater-ui.mjs",
+    "test:gate": "node tests/test-mode-gate.mjs",
+    "test:ids": "node tests/test-ids.mjs",
+    "test:mock-mpv": "node tests/mock-mpv.mjs",
+    "test:e2e": "node tests/test-mode-e2e.mjs",
+    "test:focus": "node tests/test-mode-focus.mjs",
+    "test:playwright": "node tests/playwright-smoke.mjs",
+    "test:regression": "node tests/run-regression.mjs",
     "tauri": "node scripts/tauri.mjs"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.12.4"
+    "@tauri-apps/cli": "^2.12.4",
+    "playwright-core": "^1.66.1"
   }
 }

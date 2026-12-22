@@ -493,20 +493,20 @@
 <div class="wrap">
   <div class="toolbar">
     <div class="field">
-      <button type="button" id="btnOpenVideo" class="btn-folder" title="选择本地视频文件">🎬 打开视频</button>
-      <button type="button" id="btnOpenFolder" class="btn-folder" title="选择剧集文件夹，生成播放列表">📂 打开文件夹</button>
-      <button type="button" id="btnPlaylist" class="btn-folder" title="显示 / 隐藏剧集播放列表">📑 播放列表</button>
-      <button type="button" id="btnSettings" class="btn-folder" title="设置">⚙ 设置</button>
+      <button type="button" id="btnOpenVideo" class="btn-folder" title="选择本地视频文件" data-testid="toolbar.open-video">🎬 打开视频</button>
+      <button type="button" id="btnOpenFolder" class="btn-folder" title="选择剧集文件夹，生成播放列表" data-testid="toolbar.open-folder">📂 打开文件夹</button>
+      <button type="button" id="btnPlaylist" class="btn-folder" title="显示 / 隐藏剧集播放列表" data-testid="toolbar.playlist">📑 播放列表</button>
+      <button type="button" id="btnSettings" class="btn-folder" title="设置" data-testid="toolbar.settings">⚙ 设置</button>
     </div>
     <div class="chips">
-      <div class="chip" id="chipVideo">未加载视频</div>
-      <div class="chip" id="chipDanmaku">未加载弹幕</div>
+      <div class="chip" id="chipVideo" data-testid="chip.video">未加载视频</div>
+      <div class="chip" id="chipDanmaku" data-testid="chip.danmaku">未加载弹幕</div>
     </div>
   </div>
 
-  <div class="stage" id="stage">
+  <div class="stage" id="stage" data-testid="stage">
     <div id="player"></div>
-    <div class="placeholder" id="placeholder">
+    <div class="placeholder" id="placeholder" data-testid="placeholder">
       <div class="icon">📺</div>
       <div class="title">拖入视频文件开始播放</div>
       <div class="sub">
@@ -520,10 +520,10 @@
          文案不提文件名 —— 用户刚打开的就是这部片，写了只会把浮条撑长。 -->
     <div class="resume-bar" id="resumeBar" hidden>
       <span class="resume-text">上次看到 <b id="resumeTime">--:--</b></span>
-      <button type="button" class="resume-btn primary" id="resumeContinue">继续播放</button>
+      <button type="button" class="resume-btn primary" id="resumeContinue" data-testid="resume.continue">继续播放</button>
     </div>
     <!-- 提示容器：放在播放器里绝对定位（见 .toast-stack），弹在画面左上角而不是正中 -->
-    <div class="toast-stack" id="toastStack"></div>
+    <div class="toast-stack" id="toastStack" aria-live="polite" data-testid="toast.stack"></div>
   </div>
 
   <div class="infobar" id="infobar" hidden>
@@ -535,60 +535,60 @@
     <div class="info-item"><span class="info-k">弹幕数量</span><span class="info-v accent" id="infoCount">—</span></div>
     <div class="info-item"><span class="info-k">弹幕解析</span><span class="info-v" id="infoParse">—</span></div>
     <div class="info-item"><span class="info-k">当前进度</span><span class="info-v" id="infoTime">—</span></div>
-    <button type="button" class="btn-block" id="btnSubtitleEntry" title="选择字幕" hidden>📝 字幕</button>
-    <button type="button" class="btn-block" id="btnAudioEntry" title="选择音轨" hidden>🎵 音轨</button>
-    <button type="button" class="btn-block" id="btnBlockEntry" title="设置弹幕屏蔽词">🚫 弹幕屏蔽</button>
+    <button type="button" class="btn-block" id="btnSubtitleEntry" title="选择字幕" aria-label="选择字幕" data-testid="control.subtitle-entry" hidden>📝 字幕</button>
+    <button type="button" class="btn-block" id="btnAudioEntry" title="选择音轨" aria-label="选择音轨" data-testid="control.audio-entry" hidden>🎵 音轨</button>
+    <button type="button" class="btn-block" id="btnBlockEntry" title="设置弹幕屏蔽词" aria-label="设置弹幕屏蔽词" data-testid="control.block-entry">🚫 弹幕屏蔽</button>
   </div>
 
-  <div class="block-panel" id="densityPanel" hidden>
+  <div class="block-panel" id="densityPanel" role="dialog" aria-modal="true" aria-label="弹幕密度" data-testid="density.panel" hidden>
     <div class="block-head">
       <b>弹幕密度</b>
       <span class="block-count" id="densityValue">不限</span>
       <span class="spacer"></span>
-      <button type="button" id="densityClose" title="关闭">✕</button>
+      <button type="button" id="densityClose" title="关闭" aria-label="关闭弹幕密度" data-testid="density.close">✕</button>
     </div>
-    <input type="range" id="densityRange" min="0" max="7" step="1" />
+    <input type="range" id="densityRange" aria-label="弹幕密度" data-testid="density.range" min="0" max="7" step="1" />
     <div class="density-scale"><span>不限</span><span>20</span><span>12</span><span>8</span><span>5</span><span>3</span><span>2</span><span>1</span></div>
-    <div class="block-foot" id="densityStat">每秒最多放出几条，超出的直接丢弃</div>
+    <div class="block-foot" id="densityStat" data-testid="density.stat">每秒最多放出几条，超出的直接丢弃</div>
     <div class="block-foot">改动即时生效并自动保存 · 同屏条数 ≈ 每秒条数 × 速度秒数</div>
   </div>
 
-  <div class="block-panel" id="blockPanel" hidden>
+  <div class="block-panel" id="blockPanel" role="dialog" aria-modal="true" aria-label="弹幕屏蔽" data-testid="block.panel" hidden>
     <div class="block-head">
       <b>弹幕屏蔽</b>
       <span class="block-count" id="blockCount"></span>
       <span class="spacer"></span>
-      <button type="button" id="blockClose" title="关闭">✕</button>
+      <button type="button" id="blockClose" title="关闭" aria-label="关闭弹幕屏蔽" data-testid="block.close">✕</button>
     </div>
-    <label class="switch"><input type="checkbox" id="blockEnabled" /><span>启用屏蔽</span></label>
-    <label class="switch"><input type="checkbox" id="dedupeEnabled" /><span>隐藏重复弹幕</span></label>
-    <textarea id="blockWords" spellcheck="false" placeholder="一行一个屏蔽词&#10;弹幕内容包含该词即被隐藏"></textarea>
+    <label class="switch"><input type="checkbox" id="blockEnabled" aria-label="启用屏蔽" data-testid="block.enabled" /><span>启用屏蔽</span></label>
+    <label class="switch"><input type="checkbox" id="dedupeEnabled" aria-label="隐藏重复弹幕" data-testid="block.dedupe" /><span>隐藏重复弹幕</span></label>
+    <textarea id="blockWords" aria-label="屏蔽词" data-testid="block.words" spellcheck="false" placeholder="一行一个屏蔽词&#10;弹幕内容包含该词即被隐藏"></textarea>
     <div class="block-foot">包含屏蔽词的弹幕将不再显示 · 改动即时生效并自动保存</div>
   </div>
 
-  <div class="block-panel" id="audioPanel" hidden>
+  <div class="block-panel" id="audioPanel" role="dialog" aria-modal="true" aria-label="音轨" data-testid="audio.panel" hidden>
     <div class="block-head">
       <b>音轨</b>
       <span class="block-count" id="audioTrackCount"></span>
       <span class="spacer"></span>
-      <button type="button" id="audioClose" title="关闭">✕</button>
+      <button type="button" id="audioClose" title="关闭" aria-label="关闭音轨" data-testid="audio.close">✕</button>
     </div>
-    <div id="audioTrackList"></div>
+    <div id="audioTrackList" data-testid="audio.list"></div>
     <div class="block-foot">点击切换音轨（mpv 直接解码，不转码、不生成缓存文件）</div>
   </div>
 
-  <div class="block-panel" id="subtitlePanel" hidden>
+  <div class="block-panel" id="subtitlePanel" role="dialog" aria-modal="true" aria-label="字幕" data-testid="subtitle.panel" hidden>
     <div class="block-head">
       <b>字幕</b>
-      <span class="block-count" id="subtitleCount"></span>
+      <span class="block-count" id="subtitleCount" data-testid="subtitle.count"></span>
       <span class="spacer"></span>
-      <button type="button" id="subtitleClose" title="关闭">✕</button>
+      <button type="button" id="subtitleClose" title="关闭" aria-label="关闭字幕" data-testid="subtitle.close">✕</button>
     </div>
-    <div id="subtitleList"></div>
+    <div id="subtitleList" data-testid="subtitle.list"></div>
     <div class="sub-style">
       <div class="sub-row">
         <span class="sub-label">字号</span>
-        <select id="subSize">
+        <select id="subSize" aria-label="字幕字号" data-testid="subtitle.size">
           <option value="32" selected>32 px（默认）</option>
           <option value="38">38 px</option>
           <option value="44">44 px</option>
@@ -596,55 +596,55 @@
       </div>
       <div class="sub-row">
         <span class="sub-label">颜色</span>
-        <div class="sub-colors" id="subColors">
-          <button type="button" class="sub-color" data-color="#ffffff"><i style="background:#ffffff"></i>白</button>
-          <button type="button" class="sub-color" data-color="#ffff00"><i style="background:#ffff00"></i>黄</button>
-          <button type="button" class="sub-color" data-color="#00ffff"><i style="background:#00ffff"></i>青</button>
+        <div class="sub-colors" id="subColors" role="group" aria-label="字幕颜色" data-testid="subtitle.colors">
+          <button type="button" class="sub-color" data-color="#ffffff" aria-label="字幕颜色 白色"><i style="background:#ffffff"></i>白</button>
+          <button type="button" class="sub-color" data-color="#ffff00" aria-label="字幕颜色 黄色"><i style="background:#ffff00"></i>黄</button>
+          <button type="button" class="sub-color" data-color="#00ffff" aria-label="字幕颜色 青色"><i style="background:#00ffff"></i>青</button>
         </div>
       </div>
       <div class="sub-row">
         <span class="sub-label">描边</span>
-        <label class="switch"><input type="checkbox" id="subOutline" /><span>开启</span></label>
+        <label class="switch"><input type="checkbox" id="subOutline" aria-label="字幕描边" data-testid="subtitle.outline" /><span>开启</span></label>
       </div>
       <div class="sub-row">
         <span class="sub-label">延时</span>
         <span class="sub-delay-val" id="subDelayValue">0.0s</span>
       </div>
-      <input type="range" id="subDelay" min="-10" max="10" step="0.1" value="0" />
+      <input type="range" id="subDelay" aria-label="字幕延时" data-testid="subtitle.delay" min="-10" max="10" step="0.1" value="0" />
       <div class="sub-actions">
-        <button type="button" class="sub-btn" id="subReset">重置为默认</button>
+        <button type="button" class="sub-btn" id="subReset" data-testid="subtitle.reset">重置为默认</button>
       </div>
     </div>
   </div>
 
-  <aside class="playlist" id="playlist" aria-label="剧集播放列表">
+  <aside class="playlist" id="playlist" role="dialog" aria-modal="true" aria-label="剧集播放列表" data-testid="playlist.panel">
     <div class="pl-head">
       <b id="plTitle">📂 播放列表</b>
       <span id="plCount"></span>
-      <button type="button" id="plClose" title="关闭播放列表">✕</button>
+      <button type="button" id="plClose" title="关闭播放列表" aria-label="关闭播放列表" data-testid="playlist.close">✕</button>
     </div>
-    <ul class="pl-list" id="plList"></ul>
+    <ul class="pl-list" id="plList" data-testid="playlist.list"></ul>
   </aside>
 </div>
 
-  <div class="settings-mask" id="settingsMask" hidden>
-    <div class="settings-modal" role="dialog" aria-label="设置">
+  <div class="settings-mask" id="settingsMask" data-testid="settings.mask" hidden>
+    <div class="settings-modal" role="dialog" aria-modal="true" aria-label="设置">
       <div class="settings-head">
         <b>设置</b>
         <span class="spacer"></span>
-        <button type="button" id="settingsClose" title="关闭">✕</button>
+        <button type="button" id="settingsClose" title="关闭" aria-label="关闭设置" data-testid="settings.close">✕</button>
       </div>
 
       <div class="settings-row">
-        <label><input type="checkbox" id="optAutostart" /> 开机自动启动</label>
+        <label><input type="checkbox" id="optAutostart" aria-label="开机自动启动" data-testid="settings.autostart" /> 开机自动启动</label>
       </div>
 
       <div class="settings-section">
         <div class="update-head">
           <b>软件更新</b>
-          <span class="settings-ver" id="settingsVer">版本 —</span>
+          <span class="settings-ver" id="settingsVer" data-testid="settings.version">版本 —</span>
         </div>
-        <div class="update-status" id="updStatus" aria-live="polite">尚未检查更新</div>
+        <div class="update-status" id="updStatus" aria-live="polite" data-testid="settings.update-status">尚未检查更新</div>
         <div class="update-notes" id="updNotes" hidden></div>
         <div class="update-progress" id="updProgress" hidden>
           <div class="update-bar"><i id="updBar"></i></div>
@@ -654,19 +654,19 @@
           </div>
         </div>
         <div class="update-actions">
-          <button type="button" class="upd-btn" id="updCheck">检查更新</button>
-          <button type="button" class="upd-btn primary" id="updInstall" hidden>下载并安装</button>
-          <button type="button" class="upd-btn" id="updSkip" hidden>跳过此版本</button>
+          <button type="button" class="upd-btn" id="updCheck" data-testid="settings.update-check">检查更新</button>
+          <button type="button" class="upd-btn primary" id="updInstall" data-testid="settings.update-install" hidden>下载并安装</button>
+          <button type="button" class="upd-btn" id="updSkip" data-testid="settings.update-skip" hidden>跳过此版本</button>
         </div>
         <div class="settings-row">
-          <label><input type="checkbox" id="optAutoUpdate" checked /> 启动时自动检查更新</label>
+          <label><input type="checkbox" id="optAutoUpdate" aria-label="启动时自动检查更新" checked /> 启动时自动检查更新</label>
         </div>
       </div>
     </div>
   </div>
 
   <div class="update-mask" id="updateMask" hidden>
-    <div class="update-modal" role="dialog" aria-modal="true" aria-labelledby="updateDialogTitle">
+    <div class="update-modal" role="dialog" aria-modal="true" aria-labelledby="updateDialogTitle" data-testid="update.dialog">
       <div class="update-title">
         <span class="update-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
@@ -676,7 +676,7 @@
           <span id="updateDialogVersion">v—</span>
         </div>
         <span class="spacer"></span>
-        <button type="button" class="update-close" id="updateClose" title="稍后提醒" aria-label="稍后提醒">✕</button>
+        <button type="button" class="update-close" id="updateClose" title="稍后提醒" aria-label="稍后提醒" data-testid="update.close">✕</button>
       </div>
       <div>
         <div class="update-notes-label">更新内容</div>
@@ -693,12 +693,12 @@
           <span id="updateDialogProgressBytes"></span>
         </div>
       </div>
-      <div class="update-dialog-error" id="updateDialogError" role="alert" hidden></div>
+      <div class="update-dialog-error" id="updateDialogError" role="alert" data-testid="update.error" hidden></div>
       <div class="update-footer">
-        <button type="button" class="upd-btn" id="updateSkip">跳过此版本</button>
+        <button type="button" class="upd-btn" id="updateSkip" data-testid="update.skip">跳过此版本</button>
         <span class="spacer"></span>
-        <button type="button" class="upd-btn" id="updateLater">稍后</button>
-        <button type="button" class="upd-btn primary" id="updateNow">立即更新</button>
+        <button type="button" class="upd-btn" id="updateLater" data-testid="update.later">稍后</button>
+        <button type="button" class="upd-btn primary" id="updateNow" data-testid="update.now">立即更新</button>
       </div>
     </div>
   </div>
@@ -2443,6 +2443,7 @@ var mpvDragTimer = null;
     btn.className = 'art-control art-control-fit';
     btn.id = 'ctlFit';
     btn.setAttribute('role', 'button');
+    btn.setAttribute('data-testid', 'control.fit');
     btn.innerHTML = FIT_ICON;
     btn.addEventListener('click', function (e) {
       e.stopPropagation();   // 别让点击穿到播放器触发暂停
@@ -2474,6 +2475,7 @@ var mpvDragTimer = null;
     btn.id = 'ctlStop';
     btn.title = '停止播放（关闭当前视频）';
     btn.setAttribute('role', 'button');
+    btn.setAttribute('data-testid', 'control.stop');
     btn.setAttribute('aria-label', '停止播放');
     btn.innerHTML = STOP_ICON;
     btn.addEventListener('click', function (e) {
@@ -2513,6 +2515,7 @@ var mpvDragTimer = null;
     btn.id = 'ctlNext';
     btn.title = '下一集';
     btn.setAttribute('role', 'button');
+    btn.setAttribute('data-testid', 'control.next');
     btn.setAttribute('aria-label', '下一集');
     btn.innerHTML = NEXT_ICON;
     btn.addEventListener('click', function (e) {
@@ -2554,6 +2557,11 @@ var mpvDragTimer = null;
         return item.html;
       }
     });
+    // Artplayer 的齿轮面板条目用 data-name 标识；补一个稳定测试名 control.loop 供定位。
+    try {
+      var loopItems = document.querySelectorAll('.art-settings .art-setting-item[data-name="loop"]');
+      for (var li = 0; li < loopItems.length; li++) loopItems[li].setAttribute('data-testid', 'control.loop');
+    } catch (e) { /* 面板尚未渲染时忽略：不改变既有交互 */ }
   }
 
   /* ---- 字幕样式（字号 / 颜色 / 描边）与延时 ----
@@ -2751,6 +2759,7 @@ var mpvDragTimer = null;
     btn.id = 'ctlDensity';
     btn.title = '弹幕密度';
     btn.setAttribute('role', 'button');
+    btn.setAttribute('data-testid', 'control.density-entry');
     btn.setAttribute('aria-label', '弹幕密度');
     btn.innerHTML = DENSITY_ICON;
     btn.addEventListener('click', function (e) {
@@ -2779,6 +2788,78 @@ var mpvDragTimer = null;
    * 拖拽拿到真实路径，主进程直接读盘，
    * 同名弹幕零授权自动加载；拖入文件夹生成剧集播放列表。
    * ------------------------------------------------------------------ */
+  /* ------------------------------------------------------------------ *
+   * 测试口子门控（T4）：只有 test_mode_info 返回 enabled + protocol 1 +
+   * features 含 http-rpc 时才安装 window.Bplayer.test 与 bplayer://test-rpc 监听。
+   * 关闭（生产默认 / 旧后端 / 半配置）时什么都不挂，启动更新检查照常排队。
+   * ------------------------------------------------------------------ */
+  function testHookEnabled(info) {
+    return !!(info && info.enabled === true && info.protocol === 1 &&
+      Object.prototype.toString.call(info.features) === '[object Array]' &&
+      info.features.indexOf('http-rpc') !== -1);
+  }
+
+  function enableTestMode(info, deps) {
+    if (!testHookEnabled(info)) return false;
+    if (!deps || !deps.testApi || typeof deps.invoke !== 'function' || typeof deps.listen !== 'function') return false;
+    var api = deps.testApi;
+    window.Bplayer = window.Bplayer || {};
+    window.Bplayer.test = Object.freeze({
+      version: 1,
+      dispatch: api.dispatch,
+      snapshot: api.snapshot,
+      waitFor: api.waitFor,
+      openVideo: api.openVideo,
+      openFolder: api.openFolder,
+      stop: api.stop,
+      click: api.click,
+      player: api.player,
+      invokeGuarded: api.invokeGuarded
+    });
+    var listenRet = deps.listen('bplayer://test-rpc', function (ev) {
+      var p = ev && ev.payload ? ev.payload : ev;
+      if (!p || typeof p.id !== 'number' || typeof p.cmd !== 'string') return;
+      Promise.resolve().then(function () {
+        return api.dispatch(p.cmd, p.args && typeof p.args === 'object' ? p.args : {});
+      }).then(function (data) {
+        return deps.invoke('test_rpc_result', { id: p.id, ok: true, data: data === undefined ? null : data });
+      }, function (err) {
+        var e = api.normalizeError ? api.normalizeError(err) : err;
+        return deps.invoke('test_rpc_result', {
+          id: p.id, ok: false, data: null,
+          error: { code: (e && e.code) || 'E_INTERNAL', message: (e && e.message) || '页面执行失败' }
+        });
+      }).catch(function () {});
+    });
+    if (listenRet && typeof listenRet.catch === 'function') listenRet.catch(function () {});
+    try {
+      Promise.resolve(deps.invoke('test_ui_ready', { protocol: 1 })).catch(function () {});
+    } catch (e) { /* 握手失败不抛到页面 */ }
+    return true;
+  }
+
+  function scheduleStartupUpdateCheckIfProduction(info, checkFn) {
+    if (testHookEnabled(info)) return false;
+    if (typeof checkFn === 'function') checkFn();
+    return true;
+  }
+
+  function initTestMode() {
+    var T = window.__TAURI__;
+    if (!T || !T.core || typeof T.core.invoke !== 'function' || !T.event || typeof T.event.listen !== 'function') return;
+    var invokeFn = T.core.invoke;
+    Promise.resolve(invokeFn('test_mode_info')).then(function (info) {
+      if (!testHookEnabled(info)) return;
+      var api = window.__BplayerDesktopTest;
+      if (!api) return;
+      enableTestMode(info, {
+        invoke: invokeFn,
+        listen: function (name, cb) { return T.event.listen(name, cb); },
+        testApi: api
+      });
+    }).catch(function () {});
+  }
+
   function initDesktop() {
     var T = window.__TAURI__;
     var invoke = T.core.invoke;
@@ -2798,6 +2879,8 @@ var mpvDragTimer = null;
       playlist.forEach(function (ep, i) {
         var li = document.createElement('li');
         li.className = 'pl-item' + (i === currentEpIndex ? ' current' : '');
+        li.setAttribute('data-testid', 'playlist.item');
+        li.setAttribute('data-ep-index', String(i));
         li.title = ep.name + (ep.danmaku ? ' · ' + ep.danmaku : ' · 无同名弹幕');
         var nm = document.createElement('span');
         nm.className = 'pl-name';
@@ -2866,6 +2949,10 @@ var mpvDragTimer = null;
 
     // ---- 轨道/字幕状态（mpv 通路；音轨与字幕的权威都是 mpv 的 track-list） ----
     var currentVideoPath = '';  // 当前播放的源视频（归一化路径）
+    // 测试快照用的阶段标记：加载中 / 失败 / 主动停止（无片时区分 empty 与 stopped）。
+    var testLoading = false;
+    var testLoadError = false;
+    var testStoppedState = false;
     // 下面三个代际是同一类东西：异步请求回来时，用户可能已经改主意了。
     // 用代际而不是「比一下 currentVideoPath」：后者挡不住「fs_stat 还没回来、
     // currentVideoPath 还没更新」那段窗口，先发起的旧请求会把最后一次点击翻盘。
@@ -3205,6 +3292,8 @@ var mpvDragTimer = null;
       mpvAudioList.forEach(function (t, i) {
         var item = document.createElement('div');
         item.className = 'track-item' + (t.selected ? ' current' : '');
+        item.setAttribute('data-testid', 'track.audio.item');
+        item.setAttribute('data-track-id', String(t.id));
         var main = document.createElement('span');
         main.className = 't-name';
         main.textContent = (t.title || t.lang || ('音轨' + (i + 1))) + (t.default ? '（默认）' : '');
@@ -3241,6 +3330,8 @@ var mpvDragTimer = null;
       subItems.forEach(function (s) {
         var item = document.createElement('div');
         item.className = 'track-item' + (mountedSubId === s.id ? ' current' : '');
+        item.setAttribute('data-testid', 'track.subtitle.item');
+        item.setAttribute('data-track-id', s.sid != null ? String(s.sid) : String(s.id));
         var main = document.createElement('span');
         main.className = 't-name';
         main.textContent = s.name;
@@ -3434,6 +3525,9 @@ var mpvDragTimer = null;
       document.title = 'Danmuku Video Player · 本地视频 + 弹幕播放器';
       // 6) 清状态（与 desktopLoadVideo 开片时的重置项一一对应，漏一个就会串到下一部）
       currentVideoPath = '';
+      testStoppedState = true;
+      testLoading = false;
+      testLoadError = false;
       currentVideoName = '';
       subItems = [];
       mountedSubId = '';
@@ -3481,10 +3575,18 @@ var mpvDragTimer = null;
       // 改回自己并重新加载（最后一次点击作废）。
       // 返回值是本次代际；被取代或失败时返回 0，调用方（拖放）据此判断能不能续挂字幕。
       var seq = ++videoLoadSeq;
+      testLoading = true;
+      testLoadError = false;
+      testStoppedState = false;
       var name = pathName(path);
       var st = await invoke('fs_stat', { path: path });
       if (seq !== videoLoadSeq) return 0; // 之后又发起了换片，本次什么都不做
-      if (st.kind !== 'file') { toast('文件不存在：' + clipName(name, 40)); return 0; }
+      if (st.kind !== 'file') {
+        testLoading = false;
+        testLoadError = true;
+        toast('文件不存在：' + clipName(name, 40));
+        return 0;
+      }
       var prevVideoPath = currentVideoPath; // 用来区分「真换片」和「同一文件重开」
       currentVideoPath = normPath(path);
       subItems = [];
@@ -3568,11 +3670,12 @@ var mpvDragTimer = null;
         if (normPath(currentVideoPath) !== normPath(path)) return 0; // 已换片，丢弃；下面的 toast / clearDanmaku 也不能执行
         // B4：pair_danmaku 要读盘（网络盘可达数秒），这期间用户可能已经手动拖入弹幕。
         // 晚到的自动结果直接丢弃：不清空他挂的内容。
-        if (danmakuManual) return seq;
+        if (danmakuManual) { testLoading = false; return seq; }
         // 自动配对不弹提示（没配到也不弹「找不到同名弹幕」）：每切一集都弹只是遮挡画面。
         if (pair) desktopLoadDanmaku(pair.name, pair.text, true);
         else clearDanmaku();
       }
+      testLoading = false;
       return seq;
     }
     window.__BplayerDesktop = {
@@ -3581,6 +3684,410 @@ var mpvDragTimer = null;
       openFolder: openFolderAndPlay,
       // 拖入字幕的入口（拖放回调与外部调试共用）
       addSubtitle: addDroppedSubtitle,
+    };
+
+    // ---- 页面内测试 API 实现（仅测试模式握手后由 enableTestMode 安装为 window.Bplayer.test） ----
+    // 快照/错误一律只出 mediaId 与通用文案：绝不返回真实路径、片名、播放历史路径、诊断原文。
+    var TEST_GUARDED = ['updater_check', 'updater_download', 'updater_install', 'updater_open_releases',
+      'set_autostart', 'reveal_path', 'pick_video', 'pick_folder', 'get_autostart', 'app_version'];
+
+    function testRedact(s) {
+      return String(s == null ? '' : s)
+        .replace(/[A-Za-z]:[\\/][^\s"'<>|,;)\]}]*/g, '<path>')
+        .replace(/\\\\[^\s"'<>|,;)\]}]*/g, '<path>')
+        .replace(/\/(?:home|Users)\/[^\s"'<>|,;)\]}]*/g, '<path>');
+    }
+    function testFail(code, msg) {
+      var e = new Error(testRedact(msg || code));
+      e.code = code;
+      return e;
+    }
+    function testNormalizeError(err) {
+      if (err && typeof err === 'object' && typeof err.code === 'string' && /^E_[A-Z0-9_]+$/.test(err.code)) {
+        return { code: err.code, message: testRedact(err.message || err.code) };
+      }
+      var s = String(err && err.message ? err.message : err);
+      var m = /^(E_[A-Z0-9_]+)(?::\s*)?([\s\S]*)$/.exec(s);
+      if (m) return { code: m[1], message: testRedact(m[2] || m[1]) };
+      return { code: 'E_INTERNAL', message: testRedact(s || '内部错误') };
+    }
+    function testIsNum(v) { return typeof v === 'number' && isFinite(v); }
+    function testTrackId(v) {
+      if (testIsNum(v)) return v;
+      if (typeof v === 'string' && /^\d+$/.test(v)) return Number(v);
+      return null;
+    }
+    function testUtf8(s) {
+      if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s);
+      var out = [];
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c < 0x80) out.push(c);
+        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+        else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
+      return new Uint8Array(out);
+    }
+    function testSha256Hex(bytes) {
+      var K = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+      ];
+      var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+      var len = bytes.length;
+      var total = ((len + 9 + 63) >> 6) << 6;
+      var padded = new Uint8Array(total);
+      padded.set(bytes);
+      padded[len] = 0x80;
+      var bits = len * 8;
+      var hi = Math.floor(bits / 4294967296);
+      var lo = bits >>> 0;
+      padded[total - 8] = (hi >>> 24) & 255; padded[total - 7] = (hi >>> 16) & 255;
+      padded[total - 6] = (hi >>> 8) & 255; padded[total - 5] = hi & 255;
+      padded[total - 4] = (lo >>> 24) & 255; padded[total - 3] = (lo >>> 16) & 255;
+      padded[total - 2] = (lo >>> 8) & 255; padded[total - 1] = lo & 255;
+      function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+      var w = new Array(64);
+      for (var off = 0; off < total; off += 64) {
+        for (var i = 0; i < 16; i++) {
+          w[i] = ((padded[off + i * 4] << 24) | (padded[off + i * 4 + 1] << 16) |
+            (padded[off + i * 4 + 2] << 8) | padded[off + i * 4 + 3]) >>> 0;
+        }
+        for (var i2 = 16; i2 < 64; i2++) {
+          var x = w[i2 - 15], y = w[i2 - 2];
+          var s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3);
+          var s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10);
+          w[i2] = (w[i2 - 16] + s0 + w[i2 - 7] + s1) >>> 0;
+        }
+        var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+        for (var j = 0; j < 64; j++) {
+          var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+          var ch = (e & f) ^ ((~e) & g);
+          var t1 = (h + S1 + ch + K[j] + w[j]) >>> 0;
+          var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+          var maj = (a & b) ^ (a & c) ^ (b & c);
+          var t2 = (S0 + maj) >>> 0;
+          h = g; g = f; f = e; e = (d + t1) >>> 0;
+          d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+        }
+        H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0;
+        H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+        H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0;
+        H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+      }
+      var out = '';
+      for (var k = 0; k < 8; k++) out += ('00000000' + (H[k] >>> 0).toString(16)).slice(-8);
+      return out;
+    }
+    function testMediaId(path) {
+      var norm = String(path).toLowerCase().replace(/\\/g, '/');
+      return 'm_' + testSha256Hex(testUtf8('bplayer-media\u0000' + norm)).slice(0, 12);
+    }
+    function testPhase(dbg) {
+      if (testLoading) return 'loading';
+      if (testLoadError) return 'error';
+      if (!currentVideoPath) return testStoppedState ? 'stopped' : 'empty';
+      var paused = dbg && typeof dbg.paused === 'boolean' ? dbg.paused : !!(art && art.paused);
+      return paused ? 'paused' : 'playing';
+    }
+    function testSnapshot() {
+      var dbg = null;
+      try { if (window.DesktopMpv && typeof window.DesktopMpv.debug === 'function') dbg = window.DesktopMpv.debug(); } catch (e) { dbg = null; }
+      var v = art && art.video ? art.video : null;
+      var time = dbg && testIsNum(dbg.time) ? dbg.time : (v && testIsNum(Number(v.currentTime)) ? Number(v.currentTime) : 0);
+      var duration = dbg && testIsNum(dbg.duration) && dbg.duration > 0 ? dbg.duration
+        : (v && testIsNum(Number(v.duration)) && Number(v.duration) > 0 ? Number(v.duration) : 0);
+      var paused = dbg && typeof dbg.paused === 'boolean' ? dbg.paused : !!(art && art.paused);
+      var rate = dbg && testIsNum(dbg.rate) && dbg.rate > 0 ? dbg.rate
+        : ((art && testIsNum(Number(art.playbackRate)) && Number(art.playbackRate) > 0) ? Number(art.playbackRate) : 1);
+      var volume = dbg && testIsNum(dbg.volume) ? dbg.volume
+        : (art && testIsNum(Number(art.volume)) ? Math.round(Number(art.volume) * 100) : 100);
+      var muted = dbg && typeof dbg.muted === 'boolean' ? dbg.muted : !!(art && art.muted);
+      var eof = dbg && typeof dbg.eof === 'boolean' ? dbg.eof : !!(art && art.ended);
+      var queued = 0;
+      try { queued = danmakuQueue().length; } catch (e) { queued = 0; }
+      var resumeCount = 0;
+      try { resumeCount = resume.load().length; } catch (e2) { resumeCount = 0; }
+      var danmakuMode = document.body.classList.contains('bplayer-native-danmaku') ? 'native'
+        : (danmakuList.length ? 'dom' : 'off');
+      var sid = dbg ? testTrackId(dbg.sid) : null;
+      var aid = dbg ? testTrackId(dbg.aid) : null;
+      return {
+        protocol: 1,
+        ready: true,
+        phase: testPhase(dbg),
+        media: {
+          id: currentVideoPath ? testMediaId(currentVideoPath) : null,
+          kind: 'video',
+          playlistIndex: currentEpIndex,
+          playlistCount: playlist.length,
+          hasDanmaku: danmakuList.length > 0,
+          danmakuCount: danmakuList.length
+        },
+        playback: { time: time, duration: duration, paused: paused, rate: rate, volume: volume, muted: muted, eof: eof },
+        danmaku: { mode: danmakuMode, enabled: danmakuList.length > 0, queued: queued, limit: densityState.limit },
+        subtitle: {
+          tracks: mpvSubList.length,
+          selectedId: sid,
+          manual: !!subtitleManual,
+          suppressed: !!subtitleAutoSuppressed,
+          style: { size: subStyle.size, color: subStyle.color, outline: !!subStyle.outline },
+          delayMs: subDelayMs
+        },
+        audio: { tracks: mpvAudioList.length, selectedId: aid },
+        fit: appSettings.fit,
+        loop: appSettings.loop,
+        panels: {
+          settings: !$('settingsMask').hidden,
+          subtitle: !$('subtitlePanel').hidden,
+          audio: !$('audioPanel').hidden,
+          playlist: $('playlist').classList.contains('open'),
+          block: !$('blockPanel').hidden,
+          density: !$('densityPanel').hidden,
+          update: !$('updateMask').hidden
+        },
+        update: {
+          autoCheck: updatePrefs.autoCheck !== false,
+          stage: updater.phase,
+          hasError: !!updater.errorKind || updater.phase === 'error',
+          skipped: !!updatePrefs.skippedVersion
+        },
+        resume: { count: resumeCount },
+        playlist: { count: playlist.length, index: currentEpIndex }
+      };
+    }
+    function testWaitFor(q) {
+      q = q && typeof q === 'object' ? q : {};
+      var path = q.path;
+      if (typeof path !== 'string' || !/^[a-z][A-Za-z0-9]*(\.[a-z][A-Za-z0-9]*)*$/.test(path)) {
+        return Promise.reject(testFail('E_BAD_ARGS', 'path 非法'));
+      }
+      var timeoutMs = (q.timeoutMs === undefined || q.timeoutMs === null) ? 5000 : Number(q.timeoutMs);
+      if (!isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 8000) {
+        return Promise.reject(testFail('E_BAD_ARGS', 'timeoutMs 超出 100-8000'));
+      }
+      var hasEquals = Object.prototype.hasOwnProperty.call(q, 'equals');
+      var hasIn = Object.prototype.hasOwnProperty.call(q, 'in');
+      var hasTruthy = Object.prototype.hasOwnProperty.call(q, 'truthy');
+      if (!hasEquals && !hasIn && !hasTruthy) return Promise.reject(testFail('E_BAD_ARGS', '缺少匹配条件'));
+      if (hasIn && Object.prototype.toString.call(q['in']) !== '[object Array]') {
+        return Promise.reject(testFail('E_BAD_ARGS', 'in 必须是数组'));
+      }
+      function eq(a, b) {
+        if (a === b) return true;
+        if (testIsNum(a) && testIsNum(b)) return Math.abs(a - b) < 1e-9;
+        if (a && b && typeof a === 'object' && typeof b === 'object') {
+          try { return JSON.stringify(a) === JSON.stringify(b); } catch (e) { return false; }
+        }
+        return false;
+      }
+      function readPath(snap, p) {
+        var parts = String(p).split('.');
+        var cur = snap;
+        for (var i = 0; i < parts.length; i++) {
+          if (cur == null || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, parts[i])) return { ok: false, value: undefined };
+          cur = cur[parts[i]];
+        }
+        return { ok: true, value: cur };
+      }
+      function hit(snap) {
+        var r = readPath(snap, path);
+        if (!r.ok) return false;
+        if (hasEquals) return eq(r.value, q.equals);
+        if (hasIn) {
+          for (var i = 0; i < q['in'].length; i++) if (eq(r.value, q['in'][i])) return true;
+          return false;
+        }
+        return !!r.value;
+      }
+      var deadline = Date.now() + timeoutMs;
+      function poll() {
+        var snap = testSnapshot();
+        if (hit(snap)) return Promise.resolve(snap);
+        if (Date.now() >= deadline) return Promise.reject(testFail('E_TEST_TIMEOUT', '等待条件超时'));
+        return new Promise(function (res) { setTimeout(res, 50); }).then(poll);
+      }
+      return poll();
+    }
+    function testOpenVideo(args) {
+      var path = args && args.path;
+      if (typeof path !== 'string' || !path.trim()) return Promise.reject(testFail('E_BAD_ARGS', '缺少 path'));
+      return invoke('fs_stat', { path: path }).then(function (st) {
+        if (!st || st.kind !== 'file') throw testFail('E_MEDIA_NOT_FOUND', '文件不存在或不是文件');
+        testLoading = true; testLoadError = false; testStoppedState = false;
+        return desktopLoadVideo(path, null);
+      }, function () {
+        throw testFail('E_MEDIA_NOT_FOUND', '文件不可访问');
+      }).then(function (seq) {
+        if (!seq) {
+          testLoading = false; testLoadError = true;
+          throw testFail('E_OPEN_FAILED', '打开视频失败');
+        }
+        testLoading = false; testLoadError = false;
+        var snap = testSnapshot();
+        return {
+          mediaId: snap.media.id,
+          phase: snap.phase === 'paused' ? 'paused' : 'playing',
+          playlist: { index: snap.playlist.index, count: snap.playlist.count }
+        };
+      }, function (e) {
+        if (e && e.code) { testLoading = false; throw e; }
+        testLoading = false; testLoadError = true;
+        throw testFail('E_OPEN_FAILED', '打开视频失败');
+      });
+    }
+    function testOpenFolder(args) {
+      var dir = args && args.dir;
+      if (typeof dir !== 'string' || !dir.trim()) return Promise.reject(testFail('E_BAD_ARGS', '缺少 dir'));
+      return invoke('fs_stat', { path: dir }).then(function (st) {
+        if (!st || st.kind !== 'dir') throw testFail('E_NOT_A_DIRECTORY', '不是目录');
+        testLoadError = false; testStoppedState = false;
+        return openFolderAndPlay(dir);
+      }, function () {
+        throw testFail('E_NOT_A_DIRECTORY', '不是目录');
+      }).then(function (scan) {
+        if (!scan) throw testFail('E_OPEN_FAILED', '打开文件夹失败');
+        var count = scan && scan.episodes ? scan.episodes.length : 0;
+        if (!count) return { started: false, playlistCount: 0, mediaId: null };
+        if (!currentVideoPath) throw testFail('E_OPEN_FAILED', '打开文件夹失败');
+        var snap = testSnapshot();
+        return { started: true, playlistCount: playlist.length || count, mediaId: snap.media.id };
+      });
+    }
+    function testStop() {
+      stopPlayback();
+      return testSnapshot();
+    }
+    function testClick(args) {
+      var testId = args && args.testId;
+      if (typeof testId !== 'string' || !testId) throw testFail('E_BAD_ARGS', '缺少 testId');
+      var all = document.querySelectorAll('[data-testid]');
+      var hits = [];
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].getAttribute('data-testid') === testId) hits.push(all[i]);
+      }
+      if (!hits.length) throw testFail('E_NO_ELEMENT', '找不到测试元素');
+      if (hits.length > 1) throw testFail('E_TEST_ID_NOT_UNIQUE', '测试元素不唯一');
+      hits[0].click();
+      return { clicked: true };
+    }
+    function testPlayer(args) {
+      args = args && typeof args === 'object' ? args : {};
+      var op = args.op, value = args.value;
+      var mpv = window.DesktopMpv;
+      if (!mpv || typeof mpv !== 'object') return Promise.reject(testFail('E_MPV_UNAVAILABLE', 'mpv 未初始化'));
+      var method, callArgs = [];
+      switch (op) {
+        case 'pause': method = 'pause'; break;
+        case 'play': method = 'play'; break;
+        case 'seek':
+          if (!testIsNum(value)) return Promise.reject(testFail('E_BAD_ARGS', 'seek 需要数值'));
+          method = 'seekTo'; callArgs = [value]; break;
+        case 'setRate':
+          if (!testIsNum(value) || value <= 0) return Promise.reject(testFail('E_BAD_ARGS', 'setRate 需要正数'));
+          method = 'setRate'; callArgs = [value]; break;
+        case 'setVolume':
+          if (!testIsNum(value)) return Promise.reject(testFail('E_BAD_ARGS', 'setVolume 需要数值'));
+          method = 'setVolume'; callArgs = [value]; break;
+        case 'setMute':
+          if (typeof value !== 'boolean') return Promise.reject(testFail('E_BAD_ARGS', 'setMute 需要布尔值'));
+          method = 'setMute'; callArgs = [value]; break;
+        case 'setSid':
+        case 'setAid':
+          if (!(value === null || value === undefined || testIsNum(value))) return Promise.reject(testFail('E_BAD_ARGS', op + ' 需要数字或 null'));
+          method = op; callArgs = [value === undefined ? null : value]; break;
+        case 'setSubDelay':
+          if (!testIsNum(value)) return Promise.reject(testFail('E_BAD_ARGS', 'setSubDelay 需要数值'));
+          method = 'setSubDelay'; callArgs = [value]; break;
+        case 'setSubScale':
+          if (!testIsNum(value) || value <= 0) return Promise.reject(testFail('E_BAD_ARGS', 'setSubScale 需要正数'));
+          method = 'setSubScale'; callArgs = [value]; break;
+        case 'setSubVisible':
+          if (typeof value !== 'boolean') return Promise.reject(testFail('E_BAD_ARGS', 'setSubVisible 需要布尔值'));
+          method = 'setSubVisible'; callArgs = [value]; break;
+        case 'setSubColor':
+          if (typeof value !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(value)) return Promise.reject(testFail('E_BAD_ARGS', 'setSubColor 需要 #RRGGBB'));
+          method = 'setSubColor'; callArgs = [value]; break;
+        case 'setSubBorder':
+          if (!testIsNum(value)) return Promise.reject(testFail('E_BAD_ARGS', 'setSubBorder 需要数值'));
+          method = 'setSubBorder'; callArgs = [value]; break;
+        case 'addSub':
+          if (!args.path || typeof args.path !== 'string') return Promise.reject(testFail('E_BAD_ARGS', 'addSub 需要 path'));
+          method = 'addSub'; callArgs = [args.path, args.select !== false]; break;
+        default:
+          return Promise.reject(testFail('E_BAD_ARGS', '未知 player 操作'));
+      }
+      if (typeof mpv[method] !== 'function') return Promise.reject(testFail('E_MPV_UNAVAILABLE', 'mpv 未初始化'));
+      var ret;
+      try {
+        ret = mpv[method].apply(mpv, callArgs);
+      } catch (e) {
+        var ne = testNormalizeError(e);
+        return Promise.reject(testFail(/还没初始化|未初始化/.test(ne.message) ? 'E_MPV_UNAVAILABLE' : 'E_OPEN_FAILED', ne.message));
+      }
+      return Promise.resolve(ret).then(function () {
+        return { ok: true };
+      }, function (e) {
+        var ne = testNormalizeError(e);
+        if (/还没初始化|未初始化/.test(ne.message)) throw testFail('E_MPV_UNAVAILABLE', ne.message);
+        throw testFail(ne.code === 'E_INTERNAL' ? 'E_OPEN_FAILED' : ne.code, ne.message);
+      });
+    }
+    function testInvokeGuarded(args) {
+      args = args && typeof args === 'object' ? args : {};
+      var name = args.name;
+      if (typeof name !== 'string' || TEST_GUARDED.indexOf(name) < 0) {
+        return Promise.reject(testFail('E_COMMAND_NOT_ALLOWED', '命令不在测试白名单'));
+      }
+      var callArgs = args.args && typeof args.args === 'object' ? args.args : {};
+      return invoke(name, callArgs).then(function (res) {
+        return res === undefined ? null : res;
+      }, function (e) {
+        var ne = testNormalizeError(e);
+        throw testFail(ne.code, ne.message);
+      });
+    }
+    function testDispatch(cmd, args) {
+      args = args && typeof args === 'object' ? args : {};
+      var p;
+      try {
+        switch (cmd) {
+          case 'snapshot': p = Promise.resolve(testSnapshot()); break;
+          case 'waitFor': p = testWaitFor(args); break;
+          case 'openVideo': p = testOpenVideo(args); break;
+          case 'openFolder': p = testOpenFolder(args); break;
+          case 'stop': p = Promise.resolve().then(testStop); break;
+          case 'click': p = Promise.resolve().then(function () { return testClick(args); }); break;
+          case 'player': p = testPlayer(args); break;
+          case 'invokeGuarded': p = testInvokeGuarded(args); break;
+          default: p = Promise.reject(testFail('E_UNKNOWN_COMMAND', '未知测试命令'));
+        }
+      } catch (e) {
+        p = Promise.reject(e);
+      }
+      return Promise.resolve(p).then(function (data) {
+        return data;
+      }, function (e) {
+        throw testNormalizeError(e);
+      });
+    }
+    window.__BplayerDesktopTest = {
+      dispatch: testDispatch,
+      snapshot: testSnapshot,
+      waitFor: testWaitFor,
+      openVideo: testOpenVideo,
+      openFolder: testOpenFolder,
+      stop: testStop,
+      click: testClick,
+      player: testPlayer,
+      invokeGuarded: testInvokeGuarded,
+      normalizeError: testNormalizeError
     };
 
     $('btnOpenVideo').addEventListener('click', async function () {
@@ -4217,7 +4724,16 @@ var mpvDragTimer = null;
       } catch (e) { /* 同上：绝不让版本号拖垮设置页 */ }
     }
     loadAppVersion();
-    scheduleStartupUpdateCheck();
+    // 启动自动更新检查必须在测试模式握手之后才决定：测试模式不联网、不排定时器；
+    // 旧后端没有 test_mode_info 命令（invoke 失败）时走生产分支，行为不变。
+    (function () {
+      function gate(info) {
+        scheduleStartupUpdateCheckIfProduction(info, scheduleStartupUpdateCheck);
+      }
+      try {
+        Promise.resolve(invoke('test_mode_info')).then(gate, function () { gate(null); });
+      } catch (e) { gate(null); }
+    })();
 
     // ---- mpv track-list 变化 → 重建字幕/音轨菜单（P2）----
     // 换片、sub-auto=fuzzy 拉起外挂轨、换轨都会让 mpv 推 track-list property-change，
@@ -4237,6 +4753,7 @@ var mpvDragTimer = null;
   loadDensityConfig();
   bindDensityPanel();
   initDesktop();
+  initTestMode();
 
   // 便于调试 / 自动化验证
   window.Bplayer = {

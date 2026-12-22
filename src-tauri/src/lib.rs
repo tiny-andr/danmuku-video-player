@@ -20,6 +20,8 @@ mod ipc;
 mod native_danmaku;
 mod open_file;
 mod proc;
+mod testctl;
+mod testmode;
 mod updater;
 
 const VIDEO_EXTS: &[&str] = &[
@@ -406,20 +408,22 @@ fn read_text_impl(path: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn pick_video() -> Option<String> {
-    rfd::FileDialog::new()
+fn pick_video() -> Result<Option<String>, String> {
+    crate::testmode::guard("pick_video")?;
+    Ok(rfd::FileDialog::new()
         .set_title("选择视频文件")
         .add_filter("视频", VIDEO_EXTS)
         .pick_file()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| p.to_string_lossy().to_string()))
 }
 
 #[tauri::command]
-fn pick_folder() -> Option<String> {
-    rfd::FileDialog::new()
+fn pick_folder() -> Result<Option<String>, String> {
+    crate::testmode::guard("pick_folder")?;
+    Ok(rfd::FileDialog::new()
         .set_title("选择剧集文件夹")
         .pick_folder()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| p.to_string_lossy().to_string()))
 }
 
 /// 在资源管理器里打开路径所在目录。
@@ -430,6 +434,8 @@ fn pick_folder() -> Option<String> {
 /// 而同步命令占的是所有 invoke 共用的那条串行通道，会把后面的请求一起堵住。
 #[tauri::command]
 async fn reveal_path(path: String) -> Result<(), String> {
+    // 测试模式禁止拉起资源管理器：会抢焦点并留下外部进程。
+    crate::testmode::guard("reveal_path")?;
     crate::blocking::blocking(move || reveal_path_impl(&path)).await?
 }
 
@@ -534,6 +540,8 @@ struct MpvInner {
     /// mpv 画面是否被前端藏起来了（离开播放页时藏，否则最后一帧会挂在首页下面）。
     video_hidden: bool,
     alive: bool,
+    /// 当前这一代 mpv 是否由测试专用 Node mock 驱动（仅测试模式可能为 true）。
+    mock: bool,
     /// 原生 DComp 弹幕层；与宿主窗口绑定，重建/退出时必须先于宿主销毁。
     overlay: Option<native_danmaku::Overlay>,
     /// 原生层不可用的原因（环境变量禁用 / DComp 初始化失败）；前端据此回退 Web 层。
@@ -568,6 +576,17 @@ impl MpvState {
         if host != 0 {
             let _ = hostwnd::destroy(host);
         }
+    }
+
+    /// 测试控制面健康信息：只暴露代数/存活/mock 标记，不暴露任何路径。
+    pub(crate) fn test_health(&self) -> (u64, bool, bool) {
+        let st = lock_inner(&self.inner);
+        (st.generation, st.alive, st.mock)
+    }
+
+    /// 供控制面映射稳定错误码用的最近一次初始化错误原文（调用方负责脱敏/映射）。
+    pub(crate) fn test_last_error(&self) -> Option<String> {
+        lock_inner(&self.inner).last_error.clone()
     }
 }
 
@@ -878,6 +897,11 @@ fn spawn_state_push(app: AppHandle, inner: Arc<Mutex<MpvInner>>, generation: u64
 
 /// 真正拉起 mpv 的那一段（调用方必须持有 `MpvState::init_lock`）。
 fn mpv_init_impl(app: &AppHandle, inner: &Arc<Mutex<MpvInner>>) -> Result<(), String> {
+    let test_cfg = testmode::config();
+    if test_cfg.enabled && test_cfg.mock_requested && test_cfg.mock.is_none() {
+        // 请求了 mock 但可执行文件/脚本缺失：明确失败，绝不回退真实 mpv。
+        return Err("E_TEST_MOCK_MISSING: mock mpv 不可用".to_string());
+    }
     // 1) 旧实例清场：看门狗判死之后用户重开，state 里可能还留着半死的 proc/ipc。
     let (old_proc, old_ipc, old_overlay) = {
         let mut st = lock_inner(inner);
@@ -917,12 +941,24 @@ fn mpv_init_impl(app: &AppHandle, inner: &Arc<Mutex<MpvInner>>) -> Result<(), St
         let _ = hostwnd::set_visible(host, false);
     }
 
-    // 3) mpv 可执行文件。
-    let mpv_exe = resolve_mpv(app)?;
+    // 3) 可执行文件：测试模式显式配置 mock 时走 Node mock，不进入 resolve_mpv 生产顺序。
+    let (mpv_exe, mock_mode, leading): (PathBuf, bool, Vec<std::ffi::OsString>) =
+        if test_cfg.enabled {
+            match &test_cfg.mock {
+                Some((node, script)) => (
+                    node.clone(),
+                    true,
+                    vec![script.clone().into_os_string()],
+                ),
+                None => (resolve_mpv(app)?, false, Vec::new()),
+            }
+        } else {
+            (resolve_mpv(app)?, false, Vec::new())
+        };
 
     // 4) 进程 + IPC。管道名带 process id + 代际号：重复初始化不会撞上上一代的管道名。
     let pipe_name = format!("bplayer-mpv-{}-{}", std::process::id(), generation);
-    let mut proc = proc::MpvProc::spawn(host, &pipe_name, &mpv_exe)?;
+    let mut proc = proc::MpvProc::spawn_with_args(host, &pipe_name, &mpv_exe, &leading)?;
     let connected = ipc::MpvIpc::connect(&pipe_name);
     let mpv_ipc = match connected {
         Ok(c) => Arc::new(c),
@@ -933,11 +969,12 @@ fn mpv_init_impl(app: &AppHandle, inner: &Arc<Mutex<MpvInner>>) -> Result<(), St
         }
     };
     eprintln!(
-        "[mpv] 已启动 pid={} exe={} pipe={} host=0x{:X}",
+        "[mpv] 已启动 pid={} exe={} pipe={} host=0x{:X} mock={}",
         proc.pid(),
         mpv_exe.display(),
         pipe_name,
-        host as usize
+        host as usize,
+        mock_mode
     );
 
     // 5) 订阅属性：失败就算初始化失败 —— 上层状态全靠这些属性，缺一条后面全是空值。
@@ -970,6 +1007,7 @@ fn mpv_init_impl(app: &AppHandle, inner: &Arc<Mutex<MpvInner>>) -> Result<(), St
         st.overlay = overlay;
         st.overlay_error = overlay_error;
         st.alive = true;
+        st.mock = mock_mode;
         st.last_error = None;
     }
     {
@@ -1463,11 +1501,38 @@ async fn mpv_screenshot(app: AppHandle, path: String) -> Result<(), String> {
 /// 前端首帧画完报到：这时才把窗口显示出来。窗口配置成 visible=false 启动，
 /// 否则 WebView2 还没画出页面时窗口先露出白底（用户实测「启动白屏一下」）。
 /// 后端另有 800ms 兜底 show —— 前端脚本异常时窗口不能一直藏着。
+/// 测试模式「显示但不激活」：SW_SHOWNOACTIVATE 不抢前台焦点，不移动系统光标。
+#[cfg(windows)]
+fn show_inactive(win: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+    if let Ok(hwnd) = win.hwnd() {
+        let raw = hwnd.0 as isize;
+        if raw != 0 {
+            unsafe {
+                ShowWindow(raw as *mut core::ffi::c_void, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn show_inactive(win: &tauri::WebviewWindow) {
+    let _ = win.show();
+}
+
 #[tauri::command]
 fn ui_ready(app: tauri::AppHandle) {
+    let action = testmode::ready_action(testmode::config());
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.set_focus();
+        match action {
+            // 生产保持既有行为：首帧画完后 show + set_focus（启动白屏修复的配套）。
+            testmode::ReadyWindowAction::Focus => {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            testmode::ReadyWindowAction::ShowInactive => show_inactive(&win),
+            testmode::ReadyWindowAction::KeepHidden => {}
+        }
     }
 }
 /// mpv 通路的全屏：只切 Tauri 主窗口的原生全屏，不让 WebView2 进入 HTML 全屏。
@@ -1485,6 +1550,39 @@ async fn window_set_fullscreen(app: AppHandle, fullscreen: bool) -> Result<(), S
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
+/// 测试模式握手信息：永远可调；禁用时返回固定关闭态，不含 token。
+#[tauri::command]
+fn test_mode_info() -> Value {
+    crate::testmode::info_for(crate::testmode::config())
+}
+
+/// 页面测试 API 就绪握手：协议号不匹配返回 E_PROTOCOL；禁用时页面不会调用。
+#[tauri::command]
+fn test_ui_ready(
+    runtime: tauri::State<'_, Arc<testctl::TestRuntime>>,
+    protocol: u32,
+) -> Result<(), String> {
+    if !crate::testmode::config().enabled {
+        return Err("E_TEST_DISABLED".to_string());
+    }
+    runtime.core().set_ui_ready(protocol)
+}
+
+/// 页面 RPC 执行结果回传：未知/迟到 id 忽略并返回 Ok(())，避免页面在关停后报错。
+#[tauri::command]
+fn test_rpc_result(
+    runtime: tauri::State<'_, Arc<testctl::TestRuntime>>,
+    id: u64,
+    ok: bool,
+    data: Option<Value>,
+    error: Option<testctl::RpcErrorPayload>,
+) -> Result<(), String> {
+    if !crate::testmode::config().enabled {
+        return Err("E_TEST_DISABLED".to_string());
+    }
+    runtime.complete(id, ok, data, error);
+    Ok(())
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -1499,8 +1597,11 @@ pub fn run() {
     //     行为和原来手写版的 fail-open 一致。
     //   - 必须注册成**第一个 plugin**：它要在其它插件初始化与 webview 创建之前跑完，
     //     第二个实例才不会先闪一个窗口、也不会去抢 WebView2 的用户数据目录。
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+    let boot_cfg = testmode::config();
+    let builder = tauri::Builder::default();
+    // 测试模式跳过单实例互斥（并行 E2E 需要多个隔离实例）；生产保持官方插件行为。
+    let builder = if testmode::single_instance_enabled(boot_cfg) {
+        builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // 第二实例带文件参数过来：存 state + 发事件，前端立刻换片。
             if let Some(path) = open_file::video_from_args(argv) {
                 open_file::stash(app, path);
@@ -1512,6 +1613,10 @@ pub fn run() {
                 let _ = win.set_focus();
             }
         }))
+    } else {
+        builder
+    };
+    builder
         .manage(open_file::PendingOpen::default())
         .manage(updater::VerifiedDownload::default())
         .invoke_handler(tauri::generate_handler![
@@ -1567,9 +1672,13 @@ pub fn run() {
             native_danmaku::mpv_native_style,
             native_danmaku::mpv_native_sync,
             ui_ready,
-            window_set_fullscreen
+            window_set_fullscreen,
+            test_mode_info,
+            test_ui_ready,
+            test_rpc_result
         ])
         .manage(MpvState::default())
+        .manage(Arc::new(testctl::TestRuntime::default()))
         .setup(|app| {
             // 窗口标题带上版本号。不写进 tauri.conf.json 是因为那里发版时要手改，
             // 而版本号的唯一真相是 Cargo.toml —— 从这里取永远不会对不上。
@@ -1580,14 +1689,46 @@ pub fn run() {
                     env!("CARGO_PKG_VERSION")
                 ));
             }
+            // 测试控制面：仅当 BPLAYER_TEST_MODE=1 + 合法 token + HTTP=1 + 绝对 discovery 才监听。
+            // 启动失败只记 stderr 不 panic：不能因为测试口子起不来影响正常窗口启动。
+            let test_cfg = testmode::config();
+            if test_cfg.http {
+                if let Some(token) = test_cfg.token.clone() {
+                    let runtime = app
+                        .state::<Arc<testctl::TestRuntime>>()
+                        .inner()
+                        .clone();
+                    let control = Arc::new(testctl::TauriControl::new(
+                        app.handle().clone(),
+                        runtime.clone(),
+                    ));
+                    match testctl::start_server(
+                        token,
+                        test_cfg,
+                        control as Arc<dyn testctl::ControlBackend>,
+                    ) {
+                        Ok(server) => runtime.set_server(server),
+                        Err(e) => eprintln!(
+                            "[testctl] start failed: {}",
+                            testmode::redact_text(&e)
+                        ),
+                    }
+                }
+            }
             // 兜底显示：正常路径是前端首帧画完后调 ui_ready 再 show（避免白屏）。
             // 前端脚本异常 / 加载失败时这里 800ms 强制显示，否则用户看到的是「程序没启动」。
             {
                 let handle = app.handle().clone();
+                // 启动前捕获窗口策略：测试模式不要被兜底线程强制 show 出来
+                // （hidden 模式必须始终不显示，默认模式由前端 ui_ready 走 ShowInactive）。
+                let boot_action = testmode::ready_action(testmode::config());
                 let spawned = std::thread::Builder::new()
                     .name("boot-show".into())
                     .spawn(move || {
                         std::thread::sleep(Duration::from_millis(800));
+                        if boot_action != testmode::ReadyWindowAction::Focus {
+                            return;
+                        }
                         if let Some(win) = handle.get_webview_window("main") {
                             if !win.is_visible().unwrap_or(true) {
                                 let _ = win.show();
@@ -1629,11 +1770,20 @@ pub fn run() {
             // 关窗即收掉 mpv 子进程与宿主子窗口，不要让它们变孤儿（占音频设备 / 文件句柄）
             if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle();
+                app.state::<Arc<testctl::TestRuntime>>().stop();
                 app.state::<MpvState>().shutdown();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // 退出事件兜底清理：正常关窗 / /v1/shutdown 的 app.exit(0) 都走这里，
+            // 保证 discovery 删除、pending RPC 收敛、mpv/mock 进程回收。
+            if let tauri::RunEvent::Exit = event {
+                app.state::<Arc<testctl::TestRuntime>>().stop();
+                app.state::<MpvState>().shutdown();
+            }
+        });
 }
 
 #[cfg(test)]

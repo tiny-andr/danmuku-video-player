@@ -402,6 +402,7 @@ pub fn open_releases_page() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn updater_check() -> Result<Option<FoundUpdate>, String> {
+    crate::testmode::guard("updater_check")?;
     crate::blocking::blocking(|| check(env!("CARGO_PKG_VERSION"))).await?
 }
 
@@ -411,6 +412,7 @@ pub async fn updater_download(
     asset: UpdateAsset,
     state: State<'_, VerifiedDownload>,
 ) -> Result<String, String> {
+    crate::testmode::guard("updater_download")?;
     let verified = crate::blocking::blocking(move || -> Result<PathBuf, String> {
         let dir = download_dir();
         let mut last_emit = Instant::now() - Duration::from_secs(1);
@@ -436,6 +438,7 @@ pub async fn updater_install(
     app: AppHandle,
     state: State<'_, VerifiedDownload>,
 ) -> Result<(), String> {
+    crate::testmode::guard("updater_install")?;
     let path = {
         let guard = state.path.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -449,6 +452,7 @@ pub async fn updater_install(
 
 #[tauri::command]
 pub fn updater_open_releases() -> Result<(), String> {
+    crate::testmode::guard("updater_open_releases")?;
     open_releases_page()
 }
 
