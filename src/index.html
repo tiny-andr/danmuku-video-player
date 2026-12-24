@@ -1350,6 +1350,12 @@
     if (!(fs > 0)) fs = 25;
     if (h > 0) fs = Math.min(h, Math.max(12, fs));
     fs = Math.round(fs);
+    // 插件字号是 CSS px，Web 层由浏览器按 devicePixelRatio 放大；原生覆盖层在
+    // 96 DPI 的物理像素画布上绘制，这里必须用同一个 dpr 换算成物理像素，
+    // 否则 150% 屏幕上弹幕相对视频只剩 2/3 大。
+    var dpr = (typeof window !== 'undefined' && Number(window.devicePixelRatio)) || 1;
+    if (!(dpr > 0) || !isFinite(dpr)) dpr = 1;
+    fs = fs * dpr;
     var opacity = Number(o.opacity);
     if (!isFinite(opacity)) opacity = 1;
     if (opacity > 1) opacity = opacity / 100;
@@ -2311,6 +2317,9 @@ var mpvDragTimer = null;
     applyMpvFit();
     pushMpvSubtitleStyle(false);
     var dpr = window.devicePixelRatio || 1;
+    // 窗口跨到缩放率不同的屏幕时逻辑尺寸可能不变、DPR 会变：原生弹幕字号按物理像素下发，
+    // 必须跟着重算；nativeDanmakuSendStyle 内部按完整样式做值去重，不会重复 invoke。
+    nativeDanmakuSendStyle(danmakuPlugin());
     var px = Math.round(css.x * dpr);
     var py = Math.round(css.y * dpr);
     var pw = Math.round(css.w * dpr);

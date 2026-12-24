@@ -39,6 +39,7 @@ function extractFn(text, name) {
 
 const colorFn = extractFn(src, 'nativeDanmakuColor');
 const styleFn = extractFn(src, 'nativeDanmakuStyleFromPlugin');
+const sendStyleFn = extractFn(src, 'nativeDanmakuSendStyle');
 const windowFn = extractFn(src, 'nativeDanmakuSendWindow');
 const syncFn = extractFn(src, 'nativeDanmakuSyncNow');
 
@@ -53,9 +54,10 @@ const nativeDanmakuColor = new Function(colorFn + '\nreturn nativeDanmakuColor;'
   assert.equal(nativeDanmakuColor(null), 0xFFFFFF);
 }
 
-function styleFor(option, rate = 1, height = 720) {
+function styleFor(option, rate = 1, height = 720, dpr = 1) {
   const art = { template: { $player: { clientHeight: height } }, playbackRate: rate };
-  const factory = new Function('art', colorFn + '\n' + styleFn + '\nreturn nativeDanmakuStyleFromPlugin;')(art);
+  const fakeWindow = { devicePixelRatio: dpr };
+  const factory = new Function('art', 'window', colorFn + '\n' + styleFn + '\nreturn nativeDanmakuStyleFromPlugin;')(art, fakeWindow);
   return factory({ option });
 }
 
@@ -85,6 +87,45 @@ function styleFor(option, rate = 1, height = 720) {
   assert.equal(s3.fontSize, 12, '字号下限与插件一致');
   assert.equal(s3.opacity, 1, '非法不透明度回落 1');
   assert.equal(s3.speed, 20, '非法速度回落默认值');
+
+  // 原生层画布和 D2D 都是物理像素（96 DPI），插件字号却是 CSS px；
+  // 不乘 devicePixelRatio 的话，150% 屏幕上字号相对视频会缩成 2/3。
+  const dpr150 = styleFor({ fontSize: 25, opacity: 100, speed: 20 }, 1, 720, 1.5);
+  assert.equal(dpr150.fontSize, 37.5, '150% 缩放：25 CSS px → 37.5 物理像素');
+  const dpr200 = styleFor({ fontSize: 25, opacity: 100, speed: 20 }, 1, 720, 2);
+  assert.equal(dpr200.fontSize, 50, '200% 缩放：25 CSS px → 50 物理像素');
+  const pctDpr = styleFor({ fontSize: '4%', opacity: 100, speed: 20 }, 1, 720, 1.5);
+  assert.equal(pctDpr.fontSize, 43.5, '百分比字号先按插件规则取整成 CSS px，再换算成物理像素');
+  const floorDpr = styleFor({ fontSize: 5, opacity: 100, speed: 20 }, 1, 720, 1.5);
+  assert.equal(floorDpr.fontSize, 18, '12px 下限是 CSS px 下限，换算后是 18 物理像素');
+}
+
+{
+  // 窗口被拖到另一块缩放率不同的屏幕：DPR 变了必须重新下发样式，不能被 styleKey 去重吃掉。
+  const calls = [];
+  const fakeWindow = { devicePixelRatio: 1 };
+  const state = { active: true, styleKey: '' };
+  const plugin = {
+    option: {
+      fontSize: 25, opacity: 100, speed: 20, synchronousPlayback: true,
+      margin: [10, '75%'], modes: [0, 1, 2], antiOverlap: true
+    }
+  };
+  const art = { template: { $player: { clientHeight: 720 } }, playbackRate: 1 };
+  const sendStyle = new Function(
+    'nativeDanmaku', 'art', 'nativeDanmakuEnqueue', 'window',
+    colorFn + '\n' + styleFn + '\n' + sendStyleFn + '\nreturn nativeDanmakuSendStyle;'
+  )(state, art, (cmd, args) => calls.push([cmd, args]), fakeWindow);
+  sendStyle(plugin);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].style.fontSize, 25);
+  sendStyle(plugin);
+  assert.equal(calls.length, 1, 'DPR 未变时不重复下发');
+  fakeWindow.devicePixelRatio = 1.5;
+  sendStyle(plugin);
+  assert.equal(calls.length, 2, 'DPR 变化后必须重新下发字号');
+  assert.equal(calls[0][0], 'mpv_native_style');
+  assert.equal(calls[1][1].style.fontSize, 37.5);
 }
 
 {
