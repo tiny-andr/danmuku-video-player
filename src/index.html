@@ -1276,8 +1276,8 @@
 
   /* ------------------------------------------------------------------ *
    * 原生弹幕层桥（DirectComposition/D2D，在 mpv 宿主子窗口上方、WebView2 下方）。
-   * 数据源仍是 danmakuQueue() 算出的当前 ±180s 窗口；原生层只负责画，
-   * 解析、屏蔽、去重、密度和样式设定全部沿用现有 JS 管线。
+   * 数据源是 danmakuQueue() 的完整过滤结果（不再切 ±180s 窗口）；原生时间轴后台一次排布，
+   * 解析、屏蔽、去重、密度和样式设定全部沿用现有 JS 管线，DOM 回退才使用窗口化。
    * ------------------------------------------------------------------ */
   var nativeDanmaku = {
     checked: false,
@@ -1288,7 +1288,10 @@
     serial: Promise.resolve(),
     styleKey: '',
     lastSyncKey: '',
-    lastState: null
+    lastState: null,
+    queueGeneration: 0,
+    queueCount: 0,
+    status: null
   };
 
   function nativeDanmakuInvoke(cmd, args) {
@@ -1302,7 +1305,10 @@
   function nativeDanmakuEnqueue(cmd, args) {
     nativeDanmaku.serial = nativeDanmaku.serial.then(function () {
       if (!nativeDanmaku.active) return null;
-      return nativeDanmakuInvoke(cmd, args);
+      return nativeDanmakuInvoke(cmd, args).then(function (st) {
+        if (st) nativeDanmaku.status = st;
+        return st;
+      });
     }).catch(function (err) {
       nativeDanmakuDisable('原生弹幕层调用失败：' + String(err));
     });
@@ -1398,9 +1404,10 @@
     nativeDanmakuEnqueue('mpv_native_style', { style: style });
   }
 
-  function nativeDanmakuSendWindow(t) {
+  // 原生路径唯一队列出口：整份已过滤列表按 media 秒一次性下发；原生层不再抽样/滤词。
+  function nativeDanmakuSendAll() {
+    var raw = danmakuQueue();
     if (!nativeDanmaku.active) return [];
-    var raw = danmakuWindowQueue(t);
     var items = [];
     for (var i = 0; i < raw.length; i++) {
       var d = raw[i];
@@ -1417,6 +1424,8 @@
       });
     }
     debugQueue = raw;
+    nativeDanmaku.queueGeneration = (nativeDanmaku.queueGeneration || 0) + 1;
+    nativeDanmaku.queueCount = items.length;
     nativeDanmakuEnqueue('mpv_native_queue', { items: items });
     return raw;
   }
@@ -1478,14 +1487,18 @@
       if (!p || !art) return;
       nativeDanmaku.styleKey = '';
       nativeDanmaku.lastSyncKey = '';
+      stopDanmakuWindowScroll();
+      danmakuAppliedSpan = danmakuOnScreenSeconds();
       // 清空插件构造时自带的列表：原生接管后不再让 Web 层每帧扫描/改 DOM。
+      applyingDanmaku = true;
       try {
         p.config({ danmuku: [] });
         p.load();
       } catch (e) {}
+      applyingDanmaku = false;
       debugQueue = [];
       nativeDanmakuSendStyle(p);
-      nativeDanmakuSendWindow(Number(art.currentTime) || 0);
+      nativeDanmakuSendAll();
       nativeDanmakuKickSync();
     } else {
       nativeDanmaku.available = false;
@@ -1539,7 +1552,10 @@
       active: nativeDanmaku.active,
       reason: nativeDanmaku.reason,
       styleKey: nativeDanmaku.styleKey,
-      lastSyncKey: nativeDanmaku.lastSyncKey
+      lastSyncKey: nativeDanmaku.lastSyncKey,
+      queueGeneration: nativeDanmaku.queueGeneration,
+      queueCount: nativeDanmaku.queueCount,
+      status: nativeDanmaku.status
     };
   };
 
@@ -1784,19 +1800,10 @@
   function danmakuLoadWindow(t, onLoaded) {
     var p = danmakuPlugin();
     if (!p || !art) return;
+    if (nativeDanmaku.active) return; // 原生整份时间轴由 applyDanmaku 下发，不走 DOM 窗口
     var gen = ++danmakuWindowGen;
     danmakuWindowAnchor = t;
     danmakuAppliedSpan = danmakuOnScreenSeconds();
-    if (nativeDanmaku.active) {
-      nativeDanmakuSendStyle(p);
-      nativeDanmakuSendWindow(t);
-      if (typeof onLoaded === 'function') {
-        Promise.resolve().then(function () {
-          if (gen === danmakuWindowGen && danmakuPlugin() === p && art) onLoaded();
-        }).catch(function () {});
-      }
-      return;
-    }
     applyingDanmaku = true;
     var loading;
     try {
@@ -1814,10 +1821,11 @@
   }
 
   function startDanmakuWindowScroll() {
+    if (nativeDanmaku.active) return; // 原生模式没有 ±180s 窗口滚动，不得创建 DOM 计时器
     if (danmakuWindowTimer) clearInterval(danmakuWindowTimer);
     danmakuWindowTimer = setInterval(function () {
       var p = danmakuPlugin();
-      if (!p || !art || !danmakuList.length) return;
+      if (!p || !art || !danmakuList.length || nativeDanmaku.active) return;
       var t = art.currentTime || 0;
       if (Math.abs(t - danmakuWindowAnchor) < DANMAKU_RELOAD_STEP) return;
       danmakuLoadWindow(t, null);
@@ -1826,12 +1834,18 @@
 
   function applyDanmaku() {
     var p = danmakuPlugin();
-    if (p) {
-      // 插件装载队列只读 option.danmuku（插件原始拼写，没有 danmaku 别名）。
-      var t = (art && art.currentTime) || 0;
-      danmakuLoadWindow(t, null);
-      startDanmakuWindowScroll();
+    if (!p) return;
+    if (nativeDanmaku.active) {
+      stopDanmakuWindowScroll();
+      danmakuAppliedSpan = danmakuOnScreenSeconds();
+      nativeDanmakuSendStyle(p);
+      nativeDanmakuSendAll();
+      return;
     }
+    // 插件装载队列只读 option.danmuku（插件原始拼写，没有 danmaku 别名）。
+    var t = (art && art.currentTime) || 0;
+    danmakuLoadWindow(t, null);
+    startDanmakuWindowScroll();
   }
 
   // 播放速度 / 「同步视频速度」开关 / 倍速变化后，同屏去重窗口跟着变：只在真的变了时重装。
@@ -1852,11 +1866,10 @@
    * 落点在窗口外 → 先按新落点重装窗口，等异步 p.load() 完成后再 seekTo。
    * 请求序号校验保证用户连续拖动时，晚到的旧加载不会拿旧落点覆盖新画面。 */
   function danmakuCatchUpOnSeek(p, now) {
-    if (!p || !art) return;
+    if (!p || !art || nativeDanmaku.active) return; // 原生靠平滑时钟的 seek 重同步，不重建队列/DOM 补场
     function land() {
       var at = Number(art && art.currentTime) || 0;
       if (Math.abs(at - now) >= 1) return;   // 加载期间又跳走了，不在旧落点补
-      if (nativeDanmaku.active) return;      // 原生层靠 sync 的媒体时钟重新落点
       if (typeof p.seekTo === 'function') p.seekTo(at);
       else if (typeof p.reset === 'function') p.reset();
     }

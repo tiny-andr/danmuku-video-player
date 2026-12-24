@@ -1,8 +1,8 @@
 //! 原生弹幕覆盖层（DirectComposition + Direct2D + DirectWrite）。
 //!
-//! 前端只负责把“当前时间窗口的弹幕 + 播放时钟 + 样式”送过来；原生线程按 60 Hz
-//! 自己推进动画，并在固定间隔用 mpv 的 time-pos 校准。这样弹幕不再经过透明
-//! WebView2 的合成路径，也不再依赖 Web 动画时钟。
+//! 前端负责屏蔽/同文去重/每秒密度并把整份已过滤列表、样式与 mpv 媒体时钟样本交给原生层。
+//! 后台线程测量并生成不可变时间轴；渲染线程用平滑时钟按显示器刷新提交，暂停冻结、真实 seek 才跳转。
+//! 这样弹幕不再经过透明 WebView2 的合成路径，也不再依赖 Web 动画时钟。
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 
@@ -51,11 +51,38 @@ fn default_margin_bottom() -> f32 { 0.25 }
 fn default_modes() -> Vec<u32> { vec![0, 1, 2] }
 fn default_true() -> bool { true }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeStats {
+    pub status: String, // ok / recovering / error
+    pub frame_limit_fps: u32,
+    pub frames: u64,
+    pub frames_with_content: u64,
+    pub last_active: u64,
+    pub interval_p50_ms: f64,
+    pub interval_p95_ms: f64,
+    pub queue_generation: u64,
+    pub layout_generation: u64,
+    pub layout_builds: u64,
+    pub layout_cancelled: u64,
+    pub device_rebuilds: u64,
+    pub dropped_samples: u64,
+    pub last_hr: String,
+    pub accepted_items: u32,
+    pub rejected_no_lane: u64,
+    pub rejected_invalid: u64,
+    pub rejected_too_wide: u64,
+    pub stored_items: u64,
+    pub requested_items: u64,
+    pub present_failures: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeStatus {
     pub available: bool,
     pub reason: Option<String>,
+    pub stats: Option<NativeStats>,
 }
 
 #[repr(C)]
@@ -67,6 +94,37 @@ struct BplayerOverlayItem {
     reserved: u32,
     start: f64,
 }
+
+/// 与 `native/overlay_api.h::BplayerOverlayStats` 逐字段一致的 POD。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BplayerOverlayStatsC {
+    struct_size: u32,
+    status: u32,
+    frame_limit_fps: u32,
+    reserved: u32,
+    frames: u64,
+    frames_with_content: u64,
+    last_active: u64,
+    interval_p50_ms: f64,
+    interval_p95_ms: f64,
+    queue_generation: u64,
+    layout_generation: u64,
+    layout_builds: u64,
+    layout_cancelled: u64,
+    device_rebuilds: u64,
+    dropped_samples: u64,
+    last_hr: i32,
+    accepted_items: u32,
+    rejected_no_lane: u64,
+    rejected_invalid: u64,
+    rejected_too_wide: u64,
+    stored_items: u64,
+    requested_items: u64,
+    present_failures: u64,
+}
+
+const ALLOWED_FRAME_LIMITS: [u32; 6] = [0, 60, 120, 144, 165, 240];
 
 extern "C" {
     fn bplayer_overlay_create(hwnd: usize, errbuf: *mut c_char, errlen: c_int) -> *mut c_void;
@@ -90,6 +148,8 @@ extern "C" {
         rate: f64,
         active: c_int,
     );
+    fn bplayer_overlay_set_frame_limit(handle: *mut c_void, fps: u32);
+    fn bplayer_overlay_get_stats(handle: *mut c_void, out: *mut BplayerOverlayStatsC);
 }
 
 /// C++ 端对象由 `bplayer_overlay_destroy` 回收；Rust 只持有句柄。
@@ -173,6 +233,46 @@ impl Overlay {
             );
         }
     }
+
+    /// 0 = 跟随显示器；有限帧上限由调用方先校验白名单。
+    pub fn set_frame_limit(&self, fps: u32) {
+        unsafe { bplayer_overlay_set_frame_limit(self.handle, fps) };
+    }
+
+    /// 读取固定大小健康 POD；不包含文本/路径，不触发渲染线程同步。
+    pub fn stats(&self) -> NativeStats {
+        let mut raw = BplayerOverlayStatsC::default();
+        unsafe { bplayer_overlay_get_stats(self.handle, &mut raw) };
+        let status = match raw.status {
+            0 => "ok",
+            1 => "recovering",
+            2 => "error",
+            _ => "unknown",
+        };
+        NativeStats {
+            status: status.to_string(),
+            frame_limit_fps: raw.frame_limit_fps,
+            frames: raw.frames,
+            frames_with_content: raw.frames_with_content,
+            last_active: raw.last_active,
+            interval_p50_ms: raw.interval_p50_ms,
+            interval_p95_ms: raw.interval_p95_ms,
+            queue_generation: raw.queue_generation,
+            layout_generation: raw.layout_generation,
+            layout_builds: raw.layout_builds,
+            layout_cancelled: raw.layout_cancelled,
+            device_rebuilds: raw.device_rebuilds,
+            dropped_samples: raw.dropped_samples,
+            last_hr: format!("0x{:08X}", raw.last_hr as u32),
+            accepted_items: raw.accepted_items,
+            rejected_no_lane: raw.rejected_no_lane,
+            rejected_invalid: raw.rejected_invalid,
+            rejected_too_wide: raw.rejected_too_wide,
+            stored_items: raw.stored_items,
+            requested_items: raw.requested_items,
+            present_failures: raw.present_failures,
+        }
+    }
 }
 
 impl Drop for Overlay {
@@ -184,15 +284,19 @@ impl Drop for Overlay {
     }
 }
 
-const MAX_ITEMS: usize = 50_000;
+// 与 native/overlay_api.h 的 BPLAYER_OVERLAY_MAX_* 一致；单测锁住两端不漂移。
+const MAX_ITEMS: usize = 200_000;
 const MAX_TEXT_UNITS: usize = 512;
-const MAX_TOTAL_UNITS: usize = 2_000_000;
+const MAX_TOTAL_UNITS: usize = 8_000_000;
 
 struct PreparedQueue {
     /// UTF-16 单元连续存储；items 里的 start 是相对 text 的偏移。
     text: Vec<u16>,
     /// (start_offset, len, mode, color, start_time)
     items: Vec<(usize, usize, u32, u32, f64)>,
+    /// 超出条数/总 UTF-16 预算而为保护内存丢弃的计数；正常 61k 片源恒为 0。
+    truncated_items: usize,
+    truncated_budget: usize,
 }
 
 fn flag_enabled(value: Option<&str>) -> bool {
@@ -221,8 +325,12 @@ fn prepare_items(items: &[NativeItem]) -> PreparedQueue {
     let mut prepared = PreparedQueue {
         text: Vec::new(),
         items: Vec::new(),
+        truncated_items: 0,
+        truncated_budget: 0,
     };
-    for item in items.iter().take(MAX_ITEMS) {
+    let keep = items.len().min(MAX_ITEMS);
+    prepared.truncated_items = items.len().saturating_sub(MAX_ITEMS);
+    for (idx, item) in items.iter().enumerate().take(keep) {
         if !item.start.is_finite() {
             continue;
         }
@@ -250,10 +358,11 @@ fn prepare_items(items: &[NativeItem]) -> PreparedQueue {
         while chars.last() == Some(&(' ' as u16)) {
             chars.pop();
         }
-        if chars.is_empty() || prepared.text.len() + chars.len() > MAX_TOTAL_UNITS {
-            if chars.is_empty() {
-                continue;
-            }
+        if chars.is_empty() {
+            continue;
+        }
+        if prepared.text.len() + chars.len() > MAX_TOTAL_UNITS {
+            prepared.truncated_budget = keep.saturating_sub(idx);
             break;
         }
         let start = prepared.text.len();
@@ -279,6 +388,7 @@ fn mpv_native_status_impl(app: &tauri::AppHandle) -> NativeStatus {
         } else {
             Some("mpv 尚未初始化，原生弹幕层未就绪".to_string())
         },
+        stats: st.overlay.as_ref().map(|overlay| overlay.stats()),
     }
 }
 
@@ -333,6 +443,21 @@ pub async fn mpv_native_sync(
 ) -> Result<NativeStatus, String> {
     crate::blocking::blocking(move || {
         with_overlay(&app, |overlay| overlay.sync(time, playing, rate, active))
+    })
+    .await
+}
+
+/// 可选软件限帧（默认 0 跟随显示器）；只接受 0/60/120/144/165/240。
+#[tauri::command]
+pub async fn mpv_native_frame_limit(
+    app: tauri::AppHandle,
+    fps: u32,
+) -> Result<NativeStatus, String> {
+    if !ALLOWED_FRAME_LIMITS.contains(&fps) {
+        return Err(format!("不支持的弹幕帧率上限 {fps}，允许 0/60/120/144/165/240"));
+    }
+    crate::blocking::blocking(move || {
+        with_overlay(&app, |overlay| overlay.set_frame_limit(fps))
     })
     .await
 }
@@ -414,5 +539,71 @@ mod tests {
 
     fn raw_empty() -> Vec<NativeItem> {
         vec![]
+    }
+
+    #[test]
+    fn prepare_items_keeps_all_61566_in_stable_time_order() {
+        // 61,566 是用户实机 143 分钟片源的真实条数；不得再被旧 50k 上限截尾。
+        let mut raw: Vec<NativeItem> = (0..61_566)
+            .map(|i| item(&format!("m{i}"), (61_566 - i) as f64, (i % 3) as u32, 0xFFFFFF))
+            .collect();
+        let p = prepare_items(&raw);
+        assert_eq!(p.items.len(), 61_566);
+        assert_eq!(p.truncated_items, 0);
+        assert_eq!(p.truncated_budget, 0);
+        for pair in p.items.windows(2) {
+            assert!(pair[0].4 <= pair[1].4);
+        }
+        assert_eq!(p.items[0].4, 1.0);
+        let (s, n, _, _, _) = p.items[0];
+        assert_eq!(String::from_utf16(&p.text[s..s + n]).unwrap(), "m61565");
+        let (s, n, _, _, _) = p.items[61_565];
+        assert_eq!(String::from_utf16(&p.text[s..s + n]).unwrap(), "m0");
+        assert_eq!(p.items[61_565].4, 61_566.0);
+        raw.clear();
+    }
+
+    #[test]
+    fn prepare_items_accepts_exact_item_cap_and_bounds_excess() {
+        let mut raw: Vec<NativeItem> = (0..MAX_ITEMS)
+            .map(|i| item("x", i as f64, 0, 0xFFFFFF))
+            .collect();
+        let p = prepare_items(&raw);
+        assert_eq!(p.items.len(), MAX_ITEMS);
+        assert_eq!(p.truncated_items, 0);
+        raw.push(item("over-cap", MAX_ITEMS as f64, 0, 0xFFFFFF));
+        let p2 = prepare_items(&raw);
+        assert_eq!(p2.items.len(), MAX_ITEMS);
+        assert_eq!(p2.truncated_items, 1);
+        assert_eq!(p2.truncated_budget, 0);
+    }
+
+    #[test]
+    fn prepare_items_stops_at_total_utf16_budget_without_panicking() {
+        let long = "a".repeat(MAX_TEXT_UNITS);
+        let count = MAX_TOTAL_UNITS / MAX_TEXT_UNITS + 2; // 15,627：前 15,625 条填满预算
+        let raw: Vec<NativeItem> = (0..count)
+            .map(|i| item(&long, i as f64, 0, 0xFFFFFF))
+            .collect();
+        let p = prepare_items(&raw);
+        assert_eq!(p.items.len(), MAX_TOTAL_UNITS / MAX_TEXT_UNITS);
+        assert_eq!(p.text.len(), MAX_TOTAL_UNITS);
+        assert_eq!(p.truncated_budget, 2);
+        assert_eq!(p.truncated_items, 0);
+        assert!(p.items.iter().all(|e| e.1 == MAX_TEXT_UNITS));
+    }
+
+    #[test]
+    fn stats_pod_and_limits_match_c_api_header() {
+        assert_eq!(std::mem::size_of::<BplayerOverlayStatsC>(), 160);
+        assert_eq!(std::mem::align_of::<BplayerOverlayStatsC>(), 8);
+        let header = include_str!("../native/overlay_api.h");
+        assert!(header.contains("#define BPLAYER_OVERLAY_MAX_ITEMS 200000u"));
+        assert!(header.contains("#define BPLAYER_OVERLAY_MAX_TEXT_UNITS 512u"));
+        assert!(header.contains("#define BPLAYER_OVERLAY_MAX_TOTAL_UNITS 8000000u"));
+        assert_eq!(MAX_ITEMS, 200_000);
+        assert_eq!(MAX_TEXT_UNITS, 512);
+        assert_eq!(MAX_TOTAL_UNITS, 8_000_000);
+        assert_eq!(ALLOWED_FRAME_LIMITS, [0, 60, 120, 144, 165, 240]);
     }
 }

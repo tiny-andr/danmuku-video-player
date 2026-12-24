@@ -383,7 +383,8 @@ const D2 = (time, text) => ({ time, text });
   state.now = 650;
   api.catchUp(state.plugin, 650);
   check('原生：窗口外只下发原生队列', calls.filter((c) => c[0] === 'config' || c[0] === 'load' || c[0] === 'seekTo'), []);
-  check('原生：窗口外下发 style + window', calls.filter((c) => c[0] === 'nativeStyle' || c[0] === 'nativeWindow').length, 2);
+  check('原生：远距 seek 不重建队列/不调用 DOM（由平滑时钟重新落点）',
+    calls.filter((c) => c[0] === 'nativeStyle' || c[0] === 'nativeWindow').length, 0);
   await Promise.resolve(); await Promise.resolve();
   check('原生：load 完成回调不调用 Web seekTo', calls.some((c) => c[0] === 'seekTo'), false);
   state.calls.length = 0;

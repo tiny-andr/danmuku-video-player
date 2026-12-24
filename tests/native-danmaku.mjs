@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 原生弹幕桥（DirectComposition）前端侧回归。
-// 从 src/index.html 抠真实函数：颜色/样式换算、队列字段映射、外推时钟的可见性同步。
-// 原生层的绘制由 Rust 单测和真机冒烟覆盖，这里只钉住 JS 与 IPC 之间的约定。
+// 从 src/index.html 抠真实函数：颜色/样式换算、整份队列下发、过滤顺序、无周期重发与 DOM 回退。
+// 原生层的绘制由 Rust/纯 C++ 单测和真机冒烟覆盖，这里钉住 JS 与 IPC 之间的约定。
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -40,7 +40,7 @@ function extractFn(text, name) {
 const colorFn = extractFn(src, 'nativeDanmakuColor');
 const styleFn = extractFn(src, 'nativeDanmakuStyleFromPlugin');
 const sendStyleFn = extractFn(src, 'nativeDanmakuSendStyle');
-const windowFn = extractFn(src, 'nativeDanmakuSendWindow');
+const sendAllFn = extractFn(src, 'nativeDanmakuSendAll');
 const syncFn = extractFn(src, 'nativeDanmakuSyncNow');
 
 const nativeDanmakuColor = new Function(colorFn + '\nreturn nativeDanmakuColor;')();
@@ -129,36 +129,40 @@ function styleFor(option, rate = 1, height = 720, dpr = 1) {
 }
 
 {
+  // 纯映射：输入已经是 danmakuQueue() 的整份结果，不再做任何时间切片或原生抽样。
   const calls = [];
-  const state = { active: true };
+  const state = { active: true, queueGeneration: 0 };
   const factory = new Function(
-    'nativeDanmaku', 'danmakuWindowQueue', 'nativeDanmakuEnqueue', 'nativeDanmakuColor',
-    'var debugQueue = [];\n' + windowFn + '\nreturn nativeDanmakuSendWindow;'
+    'nativeDanmaku', 'danmakuQueue', 'nativeDanmakuEnqueue', 'nativeDanmakuColor',
+    'var debugQueue = [];\n' + sendAllFn + '\nreturn nativeDanmakuSendAll;'
   );
   const raw = [
     { text: '滚动', time: 12.5, mode: 0, color: '#FF0000' },
     { text: '顶部', time: 13, mode: 1, color: '00ff00' },
     { text: '异常模式', time: 14, mode: 7, color: '#123' },
     { text: '', time: 15, mode: 0, color: '#FFFFFF' },
-    { text: '坏时间', time: 'oops', mode: 0, color: '#FFFFFF' }
+    { text: '坏时间', time: 'oops', mode: 0, color: '#FFFFFF' },
+    { text: '五分钟后', time: 312.5, mode: 2, color: '#abc' }
   ];
-  const sendWindow = factory(
+  const sendAll = factory(
     state,
     () => raw,
     (cmd, args) => calls.push([cmd, args]),
     nativeDanmakuColor
   );
-  const result = sendWindow(12.5);
-  assert.equal(result, raw, '仍返回原始队列给调试/UI 使用');
+  assert.equal(sendAll(), raw, '返回值仍是原始过滤队列，供调试/UI 使用');
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], 'mpv_native_queue');
   assert.deepEqual(calls[0][1].items, [
     { text: '滚动', start: 12.5, mode: 0, color: 0xFF0000 },
     { text: '顶部', start: 13, mode: 1, color: 0x00FF00 },
-    { text: '异常模式', start: 14, mode: 0, color: 0x112233 }
+    { text: '异常模式', start: 14, mode: 0, color: 0x112233 },
+    { text: '五分钟后', start: 312.5, mode: 2, color: 0xAABBCC }
   ]);
+  assert.equal(state.queueGeneration, 1);
+  assert.equal(state.queueCount, 4);
   state.active = false;
-  assert.deepEqual(sendWindow(12.5), []);
+  assert.deepEqual(sendAll(), []);
   assert.equal(calls.length, 1, '非激活状态不再下发给原生层');
 }
 
@@ -186,6 +190,218 @@ function styleFor(option, rate = 1, height = 720, dpr = 1) {
   visible = true;
   syncNow({ time: 3.25, paused: true, eof: true, rate: 2 });
   assert.deepEqual(calls[2][1], { time: 3.25, playing: false, rate: 2, active: true });
+}
+
+/* -------------------- 整份下发 / 过滤顺序 / 无周期重发 -------------------- */
+function makeCtx(list, opt = {}) {
+  const ctx = {
+    list,
+    calls: [], timers: [], nextTimer: 1, styleSends: 0, kicks: 0,
+    timersCreated: 0,
+    now: opt.now || 0,
+    rate: opt.rate || 1,
+    densityState: { limit: opt.limit === undefined ? 0 : opt.limit },
+    blockState: {
+      enabled: !!opt.blockEnabled,
+      words: opt.words || '',
+      dedupe: opt.dedupe !== false,
+    },
+    nativeDanmaku: { active: opt.native !== false, queueGeneration: 0, queueCount: 0 },
+    plugin: {
+      option: {
+        speed: 20, synchronousPlayback: true, visible: true,
+        opacity: 100, fontSize: 25, antiOverlap: true, modes: [0, 1, 2]
+      },
+      config(o) { ctx.calls.push(['config', o.danmuku.map((d) => d.text)]); },
+      load() { ctx.calls.push(['load']); return Promise.resolve(); },
+      seekTo(t) { ctx.calls.push(['seekTo', t]); },
+      reset() { ctx.calls.push(['reset']); },
+    },
+  };
+  ctx.art = {
+    get currentTime() { return ctx.now; },
+    set currentTime(v) { ctx.now = v; },
+    get playbackRate() { return ctx.rate; },
+    template: { $player: { clientHeight: 720 } },
+  };
+  const names = [
+    'danmakuKey', 'dedupeOnScreen', 'danmakuOnScreenSeconds', 'danmakuWindowQueue',
+    'stopDanmakuWindowScroll', 'danmakuLoadWindow', 'startDanmakuWindowScroll',
+    'applyDanmaku', 'reapplyDanmakuIfSpanChanged', 'danmakuCatchUpOnSeek',
+    'blockWords', 'filterDanmaku', 'densityFilter', 'danmakuQueue',
+  ];
+  const body = names.map((n) => extractFn(src, n)).join('\n');
+  const factory = new Function('ctx', `
+    var danmakuList = ctx.list;
+    var blockState = ctx.blockState;
+    var blockWordsCache = null;
+    var densityState = ctx.densityState;
+    var debugQueue = [];
+    var nativeDanmaku = ctx.nativeDanmaku;
+    var art = ctx.art;
+    var DANMAKU_HALF_WINDOW = 180, DANMAKU_RELOAD_STEP = 150;
+    var danmakuWindowAnchor = -99999, danmakuWindowTimer = null, danmakuWindowGen = 0;
+    var danmakuAppliedSpan = -1, applyingDanmaku = false;
+    function danmakuPlugin() { return ctx.plugin; }
+    function nativeDanmakuEnqueue(cmd, args) { ctx.calls.push([cmd, args]); return Promise.resolve(); }
+    function nativeDanmakuSendStyle(p) { ctx.styleSends++; }
+    function nativeDanmakuKickSync() { ctx.kicks++; }
+    function setInterval(fn, ms) { ctx.timersCreated++; var id = ctx.nextTimer++; ctx.timers.push({ id: id, fn: fn, ms: ms }); return id; }
+    function clearInterval(id) { ctx.timers = ctx.timers.filter(function (t) { return t.id !== id; }); }
+    ${colorFn}
+    ${extractFn(src, 'nativeDanmakuSendAll')}
+    ${body}
+    return {
+      applyDanmaku: applyDanmaku, reapply: reapplyDanmakuIfSpanChanged,
+      catchUp: danmakuCatchUpOnSeek, queue: danmakuQueue, windowQueue: danmakuWindowQueue,
+      setList: function (v) { danmakuList = v; },
+      setBlockWords: function (v) { blockState.words = v; blockWordsCache = null; },
+      get anchor() { return danmakuWindowAnchor; },
+    };
+  `);
+  ctx.api = factory(ctx);
+  ctx.queueCalls = () => ctx.calls.filter((c) => c[0] === 'mpv_native_queue');
+  ctx.lastQueue = () => ctx.queueCalls()[ctx.queueCalls().length - 1][1].items;
+  ctx.runTimers = () => { for (const t of ctx.timers.slice()) t.fn(); };
+  return ctx;
+}
+
+{
+  // ① 原生 active：一次发送全列表，开头 0.5s 与结尾 1000s 都在，不被 ±180s 窗口切掉。
+  const list = [
+    { time: 0.5, text: '开头', mode: 0, color: '#FF0000' },
+    { time: 100, text: '中段', mode: 1, color: '#00ff00' },
+    { time: 500, text: '远处', mode: 2, color: '#123' },
+    { time: 1000, text: '结尾', mode: 0, color: '#abcdef' },
+  ];
+  const ctx = makeCtx(list, { now: 150, native: true });
+  ctx.api.applyDanmaku();
+  assert.equal(ctx.timersCreated, 0, '原生 active 不启动 DOM 的 150 秒窗口计时器');
+  assert.equal(ctx.queueCalls().length, 1);
+  assert.equal(ctx.queueCalls()[0][0], 'mpv_native_queue');
+  assert.deepEqual(ctx.lastQueue().map((d) => d.text), ['开头', '中段', '远处', '结尾']);
+  assert.deepEqual(ctx.lastQueue()[0], { text: '开头', start: 0.5, mode: 0, color: 0xFF0000 });
+  assert.deepEqual(ctx.lastQueue()[3], { text: '结尾', start: 1000, mode: 0, color: 0xABCDEF });
+  assert.equal(ctx.nativeDanmaku.queueGeneration, 1);
+  assert.ok(ctx.nativeDanmaku.queueCount === 4);
+}
+
+{
+  // ② 数据源仍是 filterDanmaku → dedupeOnScreen → densityFilter 的唯一入口，原生不再抽。
+  const list = [
+    { time: 1.0, text: '屏蔽项', mode: 0, color: '#fff' },
+    { time: 2.0, text: '保留A', mode: 0, color: '#fff' },
+    { time: 2.1, text: '重复', mode: 0, color: '#fff' },
+    { time: 2.2, text: '重复', mode: 0, color: '#fff' },
+    { time: 2.3, text: '保留B', mode: 0, color: '#fff' },
+  ];
+  const ctx = makeCtx(list, { now: 2, native: true, blockEnabled: true, words: '屏蔽', dedupe: true, limit: 1 });
+  ctx.api.applyDanmaku();
+  assert.equal(ctx.queueCalls().length, 1);
+  // 去重后 [保留A, 重复, 保留B] 同在第 2 秒；密度 1 条/秒取等间隔第一项。
+  assert.deepEqual(ctx.lastQueue().map((d) => d.text), ['保留A']);
+  assert.deepEqual(ctx.api.queue().map((d) => d.text), ['保留A']);
+}
+
+{
+  // ③ 原生 active 时连续播放/远距 seek 只让时钟处理：不重建队列、不启动 5 秒滚动。
+  const list = [{ time: 0, text: '甲', mode: 0, color: '#fff' }, { time: 1000, text: '乙', mode: 0, color: '#fff' }];
+  const ctx = makeCtx(list, { now: 50, native: true });
+  ctx.api.applyDanmaku();
+  assert.equal(ctx.queueCalls().length, 1);
+  assert.equal(ctx.timersCreated, 0);
+  for (let i = 0; i < 6; i++) { ctx.now += 5; ctx.runTimers(); }
+  assert.equal(ctx.queueCalls().length, 1, '每 5 秒 tick 不重发队列');
+  ctx.now = 1000;
+  ctx.api.catchUp(ctx.plugin, 1000);
+  assert.equal(ctx.queueCalls().length, 1, '远距 seek 不重发整份队列');
+  assert.equal(ctx.calls.filter((c) => c[0] === 'config' || c[0] === 'load' || c[0] === 'seekTo').length, 0,
+    '原生 active 不调用 DOM 插件重载/补场');
+  await Promise.resolve(); await Promise.resolve();
+  ctx.now = 1200;
+  ctx.api.catchUp(ctx.plugin, 1200);
+  assert.equal(ctx.queueCalls().length, 1);
+}
+
+{
+  // ④ 屏蔽/去重/密度/倍速改变只重发当前过滤后的完整新列表；清空也显式发空数组。
+  const list = [
+    { time: 100, text: '保留甲', mode: 0, color: '#fff' },
+    { time: 100.1, text: '重复', mode: 0, color: '#fff' },
+    { time: 115, text: '重复', mode: 0, color: '#fff' },
+    { time: 200, text: '屏蔽乙', mode: 0, color: '#fff' },
+  ];
+  const ctx = makeCtx(list, { now: 100, native: true, blockEnabled: true, words: '屏蔽', dedupe: true, limit: 0 });
+  ctx.api.applyDanmaku();
+  assert.equal(ctx.queueCalls().length, 1);
+  assert.deepEqual(ctx.lastQueue().map((d) => d.text), ['保留甲', '重复']);
+
+  ctx.api.setBlockWords('保留'); // 与 applyBlockSettings 一样清词库缓存
+  ctx.api.applyDanmaku();
+  assert.equal(ctx.queueCalls().length, 2);
+  assert.deepEqual(ctx.lastQueue().map((d) => d.text), ['重复', '屏蔽乙'], '改屏蔽词后重发新全量，仍按同屏窗去重');
+
+  ctx.blockState.enabled = false;
+  ctx.api.applyDanmaku();
+  assert.equal(ctx.queueCalls().length, 3);
+  assert.deepEqual(ctx.lastQueue().map((d) => d.text), ['保留甲', '重复', '屏蔽乙']);
+
+  ctx.blockState.dedupe = false;
+  ctx.api.applyDanmaku();
+  assert.equal(ctx.queueCalls().length, 4);
+  assert.equal(ctx.lastQueue().length, 4);
+
+  ctx.densityState.limit = 1;
+  ctx.api.applyDanmaku();
+  assert.equal(ctx.queueCalls().length, 5);
+  assert.ok(ctx.lastQueue().length < 4, '密度变化触发重新过滤并重发');
+
+  // 2× 使同屏去重时长 20s→10s：相隔 15s 的重复不再被去掉，必须重发全量。
+  const rateCtx = makeCtx([
+    { time: 100, text: '重复', mode: 0, color: '#fff' },
+    { time: 115, text: '重复', mode: 0, color: '#fff' },
+  ], { now: 100, native: true, dedupe: true, limit: 0, rate: 1 });
+  rateCtx.api.applyDanmaku();
+  assert.equal(rateCtx.queueCalls().length, 1);
+  assert.equal(rateCtx.lastQueue().length, 1, '1× 时 15s 小于 20s 同屏窗，去重为一条');
+  rateCtx.rate = 2;
+  rateCtx.api.reapply();
+  assert.equal(rateCtx.queueCalls().length, 2, '倍速改变同屏去重跨度后重发全量');
+  assert.equal(rateCtx.lastQueue().length, 2, '2× 时同屏窗缩短到 10s，保留两条');
+  assert.ok(rateCtx.styleSends >= 1 && rateCtx.kicks >= 1);
+
+  ctx.api.setList([]);
+  ctx.api.applyDanmaku();
+  assert.equal(ctx.queueCalls().length, 6);
+  assert.deepEqual(ctx.lastQueue(), [], '清空弹幕必须显式下发空队列清掉原生旧内容');
+  assert.deepEqual(ctx.calls.filter((c) => c[0] === 'mpv_native_queue').slice(-1)[0][1], { items: [] });
+}
+
+{
+  // ⑤ 原生关闭时保持旧 DOM ±180s 窗口、p.load 与 5 秒滚动计时器。
+  const list = [
+    { time: 0.5, text: '窗外早', mode: 0, color: '#fff' },
+    { time: 100, text: '窗内甲', mode: 0, color: '#fff' },
+    { time: 250, text: '窗内乙', mode: 0, color: '#fff' },
+    { time: 400, text: '窗外晚', mode: 0, color: '#fff' },
+    { time: 1000, text: '远处', mode: 0, color: '#fff' },
+  ];
+  const ctx = makeCtx(list, { now: 180, native: false, dedupe: false, limit: 0 });
+  ctx.api.applyDanmaku();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(ctx.queueCalls().length, 0, 'DOM 回退不走原生队列 IPC');
+  assert.deepEqual(ctx.calls.filter((c) => c[0] === 'config'), [['config', ['窗外早', '窗内甲', '窗内乙']]]);
+  assert.equal(ctx.calls.filter((c) => c[0] === 'load').length, 1);
+  assert.equal(ctx.timersCreated, 1);
+  assert.equal(ctx.timers.length, 1);
+  ctx.now = 180 + 149;
+  ctx.runTimers();
+  assert.equal(ctx.calls.filter((c) => c[0] === 'load').length, 1, '未达 150s 步长不重载');
+  ctx.now = 180 + 150;
+  ctx.runTimers();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(ctx.calls.filter((c) => c[0] === 'load').length, 2, 'DOM 每 150s 仍滚动窗口');
+  assert.equal(ctx.api.anchor, 330);
 }
 
 console.log('native-danmaku: 全部通过');

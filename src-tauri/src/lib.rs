@@ -1671,6 +1671,7 @@ pub fn run() {
             native_danmaku::mpv_native_queue,
             native_danmaku::mpv_native_style,
             native_danmaku::mpv_native_sync,
+            native_danmaku::mpv_native_frame_limit,
             ui_ready,
             window_set_fullscreen,
             test_mode_info,

@@ -16,6 +16,9 @@ const TESTS = [
   'tests/folder-autoplay.mjs',
   'tests/subtitle-panel.mjs',
   'tests/native-lanes.mjs',
+  'tests/native-clock.mjs',
+  'tests/native-timeline.mjs',
+  'tests/native-trace.mjs',
   'tests/mpv-fullscreen.mjs',
   'tests/native-danmaku.mjs',
   'tests/updater-ui.mjs',
@@ -27,7 +30,8 @@ const TESTS = [
 const results = [];
 for (const t of TESTS) {
   const started = Date.now();
-  const r = spawnSync(process.execPath, [t], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 180000 });
+  const args = t.endsWith('native-trace.mjs') ? [t, '--selftest'] : [t];
+  const r = spawnSync(process.execPath, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 180000 });
   const ok = r.status === 0;
   const elapsed = Date.now() - started;
   results.push({ t, ok, status: r.status, elapsed });

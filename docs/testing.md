@@ -138,6 +138,33 @@ await app.cleanup();       // 失败则强杀；等 mock 回收；短重试删�
 返回 `{ pid, port, token, runDir, discoveryPath, raw, rpc, health, state, shutdown, killHard, waitExit, mockPid, isAlive, cleanup, stderr, cdpPort }`。
 `rpc` 非 2xx 或 `ok:false` 抛 `ApiError(code, status, body)`；`raw` 用 `node:net` 手写请求以支持自定义 `Host`/`Content-Length`/`Transfer-Encoding` 等协议边界测试；`stderr()` 输出前已把 runDir 与用户名替换为占位符。
 
+## 原生弹幕算法、桥与轨迹回归（不启动播放器）
+
+这些测试验证算法、接口契约和指标计算；不启动真实 mpv/DComp，也不能代替肉眼流畅度验收。
+
+| 命令 | 实际覆盖 |
+|---|---|
+| `npm run test:clock` | `tests/helpers/msvc.mjs` 用 MSVC `/std:c++17 /W4 /O2` 编译纯 `native-clock.cpp`，产物只在系统临时目录 `bplayer-native-native-clock/`，每次先清目录。通过输出 `native clock cases: PASS (181712 checks)`。含 0.5/1/2/3×、抖动/高频/乱序、冻结/缓存补报/暂停 seek/恢复、渐进纠偏、换速、真 seek、断样/重复/停滞/reset；另含 recovery 分类和 100/250/500 ms 退避。 |
+| `npm run test:timeline` | 编译 `tests/native-timeline.cpp` + `src-tauri/native/overlay_timeline.cpp`；通过输出 `native timeline cases: PASS (2534 checks)`。含稳定排序、每个唯一文本只测宽一次、越界/空白/NaN/负宽/过宽/模式屏蔽、坐标/车道/固定互斥/防重叠关闭轮转、1000 次乱序只读查询与线性参考一致、重复构建逐字段一致、取消/空队列。 |
+| `node tests/native-timeline.mjs --bench` | 合成 65,000 条主密集区 128 条/s、倒序输入、变化文本宽度、复用 `out`；O2 本机 2026-12-24 基线：构建 559.042 ms，1,000,000 次 active 查询共 447.739 ms，accepted 11,016 / noLane 53,984（其余 0），out 容量保持 2048。只是回归参照，不是产品真实密度/性能或硬门槛。 |
+| `npm run test:trace` | `native-trace.mjs --selftest`，通过输出 `native trace analyzer: PASS`。合成 165 Hz 均匀通过；12.1/18.2 ms 交替、60 Hz 放在 165 门槛下、帧数不足均 fail；倒退/冻结/巨跳分别被 S2 捕获；暂停行不计速度；显式 `discontinuity` 与 generation/viewport 改变不误判跳入，但去掉 discontinuity 后同一真实跳转必须报 jump；CSV 空坐标、hex HRESULT、布尔解析、21 列 `wait_ms/present_call_ms` 与暂停空字段。另验证 `steadyFromMs/steadyToMs` 只裁分析范围：首尾长停顿全段 fail、窗口内 pass 且 `frames == selectedFrames`、`totalFrames` 保留原值。合成单测不代替真实轨迹。 |
+| `npm run test:native` | 从 `src/index.html` 抠真实函数：原生激活整份下发（>±180 s 也包含）且不创建滚窗 timer；屏蔽→去重→密度结果与顺序；多次 tick / 远距 catchUp 不重发；过滤设置与倍速影响同步时长变化重发、清空显式发空数组；原生关闭后 DOM 仍 ±180 s 窗口/`p.load`/150 s timer。另钉颜色/样式/DPR 换算、同步字段去重。 |
+| `npm run test:lanes` | 既有纯 C++ `planDanmakuLanes`：入场定道、避碰、固定互斥、轮转。 |
+| `npm run test:danmaku` / `npm run test:seek` | 过滤纯函数及跳播；`test:seek` 更新后对原生激活断言不再 nativeWindow/nativeStyle、DOM 窗口/补场保留。 |
+| `cargo test --lib` | 当前 81 条纯 Rust 逻辑；`native_danmaku` 8 条含 61,566 条保留/上限/UTF-16 总预算/FFI POD 布局。无需片源或真 mpv；真实呈现不在此测试范围。 |
+| `npm run test:regression` | `tests/run-regression.mjs` 顺序运行既有 Node 回归并追加 native-clock/native-timeline/native-trace。纯 C++ 子进程日志常见 `vswhere.exe` 提示但退出 0；以汇总进程退出码为准。 |
+
+### 读取真实帧轨迹
+
+1. 先用干净环境测**前台可见**，再单独测**失焦但可见**：启动前设 `BPLAYER_NATIVE_DANMAKU_TRACE=<仓库外绝对路径>.csv`（按次诊断，不写生产配置；不设则不分配/不写文件）。后台专项要记录 OS 实际前台（`GetForegroundWindow()` 属别的进程，例如我们启动的 Tk 诊断窗）及 Bplayer 仍可见；仅 `document.hasFocus()` 不够，被遮挡/最小化不等价于普通失焦。不要为了采样杀或干扰用户的播放器或其他进程；有其他 GPU 重载/遮挡就标为受干扰。短测即可，数小时长测需用户单独同意。
+2. 等窗口初始化/首排布稳定并静置约 18–20 秒，**采集期间不要开 CDP、高频轮询或启停程序**：实测工具本身会制造毫秒级 hitch。鼠标切走后不再操作，正常关闭让 release flush。轨迹是 8192 帧有界环，满后仅保留最新，首条 `frame` 可非 0；先看 `frame,qpc_s` 范围和事件再选窗口，勿把被覆盖的起点当启动。
+3. 离线统计：`node tests/native-trace.mjs <csv> --refresh-hz <实测Hz> --min-frames 3000`。退出码 0 仅表示 S1/S2 过，S5 看 JSON `gates.s5`。需要排除启动/结尾/已知重播边界时显式传 `--steady-from-ms <相对首条qpc毫秒> --steady-to-ms <...>`，JSON 的 `steadyWindow.selectedFrames/totalFrames`、`frames==selectedFrames` 保留审计。默认不裁，原始 CSV 不改；窗口外的异常和窗口内结果一起报告，不能拿全段好看或窗口通过相互冒充。`wait_ms` 是等交换链帧槽；`present_call_ms` 只包 Present 调用；`draw_cpu_ms` 只包 BeginDraw 到 EndDraw 后，三者都不是整帧延迟/端到端 GPU 耗时。
+4. 轨迹 21 列：`frame,qpc_s,media_ms,generation,active,first_source_index,first_x_px,first_width_px,viewport_w_px,viewport_h_px,first_duration_ms,interval_ms,draw_cpu_ms,present_hr,present_count,present_refresh_count,device_rebuilds,playing,discontinuity,wait_ms,present_call_ms`。`first_*` 是渲染遍历 active 时第一项实际取到布局的滚动弹幕；`active=0` 的透明清屏也记录且 `first_*` 为空；media 用平滑时钟读数，视口用实际 snapshot 几何。失败 Present 仍记录，不删样本。`playing`/`discontinuity` 是简化的整数标记；真实重同步、重播/seek 要与 `media_ms/generation` 一起判读。
+5. 分析器 S1：跳过失败 HRESULT/DXGI_STATUS_OCCLUDED，相邻提交间隔>1.5×预期为晚帧，按 round(dt/expected)-1 计漏掉的刷新，累加最长连错；门槛为选中帧数≥`minFrames`、中位间隔误差≤10%、有效 FPS 误差≤5%、晚帧率与漏拍率≤0.5%、最长连错≤1。S2 只看 `playing=1` 且 source/generation/宽高/时长/视口相同的连续段，比较首项滚动位移/媒体期望位移；要求≥95%落在0.8–1.2、比例在0.5–1.5、无倒退/冻结/巨跳、最长连续段≥120帧。S1 是出帧节拍的主判据，S2 通过不能代替 S1。S5：draw CPU P50/P95/P99/max，要求 P95≤3 ms、P99<6.06 ms，不等于 S1。S3 paused/resumes 靠显式暂停标记；正常暂停不持续提交，没有暂停样本就不能宣称真机暂停验收。阈值为本规格工程门槛，不是 PotDanmaku 等价或统计显著性的证明。
+
+**判读注意**：60 Hz 屏用 `--refresh-hz 60`，不能拿 165 的阈值误杀；165 Hz 屏上的 60 Hz 软件节奏会因交替错拍失败。真实刷新率用 DXGI `PresentRefreshCount` 增量/QPC 或可靠工具量测，别从适配器枚举猜。自动循环重播时轨迹会见到 `generation=0,active=0` 的新一轮首帧/透明清空，随后媒体位置回到片头；这类重播边界和主动 seek 必须分列，不能把包含它的整段直接说成稳态。测试或截图若被其他程序遮挡，DXGI 可报 OCCLUDED/降低节奏；透明窗口、全屏视频、CDP/Node 工具都可能改变 GPU/CPU 调度，受干扰轨迹仅作定位证据。**S1/S2/S5 全过只是该构建、该片源、该窗口的指标证据；最终观感和相对 PotDanmaku 的体验仍由用户实机确认。**
+
+**2026-12-24 第二轮实测口径**：最终 release 的原始轨迹 `H:/tmp/bplayer-fix-final/prod-bg.csv`（仓外）共保留 `frame=558..8749`、21 列、全 `present_hr=0x00000000`。后台短合成 smoke（20s 弹幕时长，屏幕显示 165 Hz，活动量最多 32 条），不是高密度真片。`--steady-from-ms 500 --steady-to-ms 20500` 选首个循环内 3300 帧：S1 有效 165.0003 Hz、漏拍 1/3300（0.0303%）、最长连错 1；S2 `longestRunFrames=2683`、倒退/冻结/巨跳 0、absError P95=0.1751%；S5 P50=0.2827 ms、P95=0.4886 ms、P99=0.7113 ms、max=5.6441 ms；三闸过。全段/默认分析 fail：包含自动重播边界（相邻带内容提交约 188.762/180.525ms）以及拍摄截图、CDP 查询期间大量等待抖动；这些不是稳态数据，也没有被隐藏。`--steady-to-ms` 是相对轨迹当前首条的偏移，环满覆盖后再跑要重新核对实际绝对 qpc 时段。
 ## 平台与已知边界
 
 - 唯一验收平台：Windows 10/11 x64 + WebView2（README 定位）。`autostart.rs` 整模块 `#![cfg(windows)]`、`build.rs` 仅 Windows 编原生层、`bundle.targets = ["nsis"]`；macOS/Linux 当前不支持构建。`testmode.rs`/`testctl.rs` 逻辑本身只依赖 `std`，但焦点/前台窗口（`GetForegroundWindow`/`ShowWindow`）与命名管道 mock 只在 Windows 实现与验证。
