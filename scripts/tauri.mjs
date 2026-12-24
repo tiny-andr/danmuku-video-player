@@ -10,6 +10,8 @@ import { writeLatestManifestForInstaller } from './release-manifest.mjs';
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NSIS_DIR = path.join(ROOT, 'src-tauri', 'target', 'release', 'bundle', 'nsis');
+// Tauri 只能把 NSIS 产物写到 target 的中间目录；构建成功后统一归档到仓库根的 dist/（已 gitignore）。
+const DIST_DIR = path.join(ROOT, 'dist');
 const FRESH_SKEW_MS = 2000;
 
 export function freshInstallers(bundleDir, startedAt) {
@@ -25,17 +27,21 @@ export function freshInstallers(bundleDir, startedAt) {
     .map((entry) => entry.name);
 }
 
-export function normalizeFreshInstallers(bundleDir, startedAt) {
-  const renamed = [];
-  for (const name of freshInstallers(bundleDir, startedAt)) {
+export function publishFreshInstallers(bundleDir, distDir, startedAt) {
+  const fresh = freshInstallers(bundleDir, startedAt);
+  if (!fresh.length) return [];
+  fs.mkdirSync(distDir, { recursive: true });
+  const published = [];
+  for (const name of fresh) {
+    // 每个文件先校验目标名再移动，非法文件名直接抛错。
     const targetName = toGithubInstallerName(name);
-    if (targetName === name) continue;
     const source = path.join(bundleDir, name);
-    const target = path.join(bundleDir, targetName);
+    const target = path.join(distDir, targetName);
+    // rename 在同卷上是原子的，并在目标已存在（同版本重打）时替换旧包。
     fs.renameSync(source, target);
-    renamed.push({ from: name, to: targetName });
+    published.push({ from: name, to: targetName });
   }
-  return renamed;
+  return published;
 }
 
 function main() {
@@ -54,18 +60,18 @@ function main() {
   }
   if (!isBuild) return;
   try {
-    const renamed = normalizeFreshInstallers(NSIS_DIR, startedAt);
-    for (const item of renamed) {
-      console.log(`[build] GitHub 资产名: ${item.to}（由 ${item.from} 改名）`);
+    const published = publishFreshInstallers(NSIS_DIR, DIST_DIR, startedAt);
+    for (const item of published) {
+      const renamedNote = item.from === item.to ? '' : `（由 ${item.from} 改名）`;
+      console.log(`[build] 安装包已归档: ${path.join(DIST_DIR, item.to)}${renamedNote}`);
     }
-    const fresh = freshInstallers(NSIS_DIR, startedAt);
-    if (fresh.length) {
+    if (published.length) {
       const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
       const installerName =
-        fresh.find((name) => name.includes(`_${pkg.version}_`)) || fresh[0];
+        (published.find((item) => item.to.includes(`_${pkg.version}_`)) || published[0]).to;
       const notes = process.env.BPLAYER_RELEASE_NOTES || '';
       const written = writeLatestManifestForInstaller({
-        bundleDir: NSIS_DIR,
+        bundleDir: DIST_DIR,
         installerName,
         version: pkg.version,
         notes,

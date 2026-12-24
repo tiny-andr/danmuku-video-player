@@ -27,7 +27,7 @@ pwsh -NoProfile -File scripts/fetch-mpv.ps1   # 固定 URL + SHA256，已存在�
 npm run build
 ```
 
-安装包输出到 `src-tauri/target/release/bundle/nsis/`。
+安装包与更新清单 `latest.json` 统一输出到仓库根目录的 `dist/`（已加入 `.gitignore`，不入库）；`src-tauri/target/release/bundle/nsis/` 只是 Tauri 的中间目录，打包成功后产物会被移走。
 
 安装包文件名会先把空白替换成点号（例如 `Danmuku.Video.Player_2.0.0_x64-setup.exe`），生成的就是适合直接上传 GitHub Release 的资产名；`npm run build -- --no-bundle` 只编 exe，不会改动已有安装包。
 

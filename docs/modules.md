@@ -253,10 +253,10 @@ var subDelayMs    = 0;                    // 当前片字幕延时（下发 sub-
 
 ### 3.17 打包脚本（`scripts/`）
 
-- `scripts/tauri.mjs` 是 `@tauri-apps/cli` 的薄包装：`npm run build` 与 `npm run tauri -- build` 都先启动原 CLI，build 成功后才扫描 `src-tauri/target/release/bundle/nsis/`，把本次构建新生成（mtime 不早于启动前 2 秒）的 `.exe` 按 `scripts/installer-name.mjs` 改名。
+- `scripts/tauri.mjs` 是 `@tauri-apps/cli` 的薄包装：`npm run build` 与 `npm run tauri -- build` 都先启动原 CLI。Tauri 原生只能把 NSIS 安装包写到 `src-tauri/target/release/bundle/nsis/`（中间目录）；build 成功后包装器才扫描该目录里本次构建新生成（mtime 不早于启动前 2 秒）的 `.exe`，按 `scripts/installer-name.mjs` 规范化文件名并移入仓库根 `dist/`（`publishFreshInstallers()`，同版本重打直接替换 `dist/` 里的同名旧包；已是合规名的也要移动）。`src-tauri/target/.../nsis/` 不再是交付位置，历史安装包已统一归档在 `dist/`。
 - `toGithubInstallerName()` 把空白替换为点号，并要求结果只含 ASCII 字母数字与 `.`、`_`、`-`（不能以点号结尾或含路径分隔符），否则抛错让构建失败。Tauri 2.12.4 没有 installerFilename 配置项，且不能改 `productName`（会改变安装目录/应用元数据），所以只能在 CLI 成功后改名；GitHub Release 上传也会把文件名里的空格替换为点号，本地直接产出同名文件后上传就不再发生二次改名。
-- `npm run test:packaging` 单测 `toGithubInstallerName` 与 `normalizeFreshInstallers`：旧安装包（`--no-bundle` 不新建）原样保留，新生成的带空格安装包被改名，非法文件名被拒；同时单测 `release-manifest.mjs` 产出的 `latest.json`（版本、notes、`platforms.windows-x64` 的 name/size/sha256/url，版本不匹配与非法摘要抛错）。
-- 打包脚本在检测到本次新生成的安装包后写 `src-tauri/target/release/bundle/nsis/latest.json`；更新说明取环境变量 `BPLAYER_RELEASE_NOTES`（可空）。发版时 `latest.json` 必须和安装包一起上传到同一个 GitHub Release，否则客户端 `releases/latest/download/latest.json` 会 404。
+- `npm run test:packaging` 单测 `toGithubInstallerName` 与 `publishFreshInstallers`：本次新生成的带空格/已合规安装包都改名并移入 `dist/`，同版本已有同名包被覆盖，非本次构建的旧包不被误挪，`--no-bundle` 不动 `dist/`，非法文件名被拒；同时单测 `release-manifest.mjs` 产出的 `latest.json`（版本、notes、`platforms.windows-x64` 的 name/size/sha256/url，版本不匹配与非法摘要抛错）。
+- 打包脚本在检测到本次新生成的安装包并归档到 `dist/` 后，在 `dist/latest.json` 写更新清单；更新说明取环境变量 `BPLAYER_RELEASE_NOTES`（可空）。`dist/` 已加入仓库 `.gitignore`，只保留本地、不入库。发版时从 `dist/` 取 `latest.json` 和同版本安装包一起上传到同一个 GitHub Release，否则客户端 `releases/latest/download/latest.json` 会 404。
 
 ### 3.18 软件更新（`updater.rs` + 设置页/启动弹窗）
 

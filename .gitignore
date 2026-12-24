@@ -1,5 +1,7 @@
 node_modules/
 src-tauri/target/
+# 本地打包产物（安装包与 latest.json），只归档不分发进仓库
+dist/
 /src-tauri/gen/schemas
 .tmp-*
 tmp/

@@ -30,7 +30,7 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 | `src-tauri/src/open_file.rs` | 从命令行参数/文件关联打开视频：argv 解析、待打开文件 state、`take_open_file` 命令、`bplayer://open-file` 事件 |
 | `src-tauri/src/autostart.rs` | 注册表 `Run` 项自启动 |
 | `src-tauri/src/updater.rs` | 软件更新：读取 GitHub Release 静态 `latest.json`、下载安装包到临时目录并校验大小 + SHA-256、启动 NSIS 静默安装并重开；`updater_check/download/install/open_releases` 四条命令 |
-| `scripts/tauri.mjs` / `scripts/installer-name.mjs` / `scripts/release-manifest.mjs` | Tauri CLI 包装器 + GitHub 合规安装包文件名规则；打包成功后重命名新生成的 NSIS `.exe`，并生成随 Release 上传的 `latest.json`（版本、更新说明、安装包名/大小/SHA-256/地址） |
+| `scripts/tauri.mjs` / `scripts/installer-name.mjs` / `scripts/release-manifest.mjs` | Tauri CLI 包装器 + GitHub 合规安装包文件名规则；打包成功后把本次新生成的 NSIS `.exe` 改名并归档到仓库根 `dist/`（同版本覆盖），并在 `dist/` 生成随 Release 上传的 `latest.json`（版本、更新说明、安装包名/大小/SHA-256/地址） |
 | `src-tauri/src/testmode.rs` | 测试口子策略层：环境变量解析（默认关、半配置整体禁用的 fail-closed）、受门控命令 guard（updater 四条 / `set_autostart` / `reveal_path` / `pick_video` / `pick_folder`）、路径脱敏、`media_id`、`ready_action` 窗口策略、测试模式单实例旁路、`info_for` 握手信息 |
 | `src-tauri/src/testctl.rs` | 仅回环 HTTP 控制面（`std::net` 手写、`127.0.0.1:0`、Host/Bearer/Content-Length/并发上限校验、discovery 原子写删）+ `PendingRpc` / `RpcCore` / `TauriControl` RPC 桥、`TestRuntime`、`/v1/shutdown` 收敛 |
 | `tests/fixtures/mock-mpv.mjs` + `tests/helpers/test-app.mjs` | 测试模式协议级 mock mpv（Node 命名管道 JSON IPC，由 Job Object 兜底回收）；测试启动器（隔离 runDir / WebView2 user data、discovery/uiReady 等待、`raw`/`rpc`/`shutdown`/`cleanup`、可选 CDP 端口） |
@@ -43,9 +43,11 @@ Tauri 2 桌面播放器：打开本机视频，自动配同目录的弹幕 XML �
 ## 4. 构建与验证
 
 ```powershell
-npm run build -- --no-bundle        # 只编 exe，不出安装包（迭代时用这个）
-npm run build                       # 出 NSIS 安装包，落在 src-tauri/target/release/bundle/nsis/
+npm run build -- --no-bundle        # 只编 exe（src-tauri/target/release/danmuku-video-player.exe），不出安装包
+npm run build                       # 出 NSIS 安装包：归档到仓库根 dist/，同目录生成 latest.json
 ```
+
+**打包产物统一放 `dist/`**：Tauri 原生只会把 NSIS 包写到 `src-tauri/target/release/bundle/nsis/`（中间目录，不再是交付位置），包装器 `scripts/tauri.mjs` 在构建成功后把本次新生成的 `.exe` 规范化文件名并移入 `dist/`，再在 `dist/` 写 `latest.json`；`dist/` 已写入仓库 `.gitignore`，不入库、不提交。历史安装包也已集中到 `dist/`。发版时从 `dist/` 取同版本安装包与 `latest.json`。
 
 **验证界面改动必须把程序真跑起来看截图**，别只断言 DOM 状态。
 
@@ -77,7 +79,7 @@ npm run test:subtitle   # 字幕面板：无保存/位置/说明，改动与重�
 npm run test:native     # 原生弹幕桥：颜色/样式换算、窗口队列字段、外推时钟同步与去重
 npm run test:lanes      # 原生车道纯 C++ 算法：入场定道、窗口滚动沿用、丢弃不冒头、固定互斥
 npm run test:fullscreen # 标准全屏走 Tauri 原生全屏；窗口全屏走 bplayer-web-fs 铺满程序窗口并重算宿主矩形
-npm run test:packaging  # 打包脚本：GitHub 合规安装包文件名、旧包不被误改、latest.json 生成
+npm run test:packaging  # 打包脚本：GitHub 合规文件名、新包移入 dist 且同版本覆盖、旧包不被误改、latest.json 生成
 npm run test:updater    # 软件更新 UI 逻辑：更新存档回落、可验证性（缺 SHA/大小/非 https 拒绝）、进度百分比、关键 DOM/命令接线
 ```
 
@@ -162,7 +164,7 @@ npm run test:regression  # 既有 11 个 Node 回归 + test-mode-gate/test-ids/m
 
 **research/ 只归 main**：研究报告只在主工作树 `H:/Project/Bplayer`（固定检出 `main`）里写和提交。**禁止在主工作树里 `git checkout` / `git switch` 到其他分支**；要开发其他分支，另开临时工作树（`git -C H:/Project/Bplayer worktree add H:/Project/Bplayer-<名字> <分支>`），用完删除，别在主目录切分支。此前报告先在 `mpv-engine` 提交、又搬到不存在的 `research-docs` 工作树、最后才回到 `main`，每次切分支 `research/` 都会在目录里消失或被带着走 —— 不要重演。其他分支的工作树不创建、不提交 `research/` 下的文件。
 
-**发版**：GitHub Release / tag / 上传资产要**每轮单独拿同意**，跟 git push 是两个独立的门。版本号要同时改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处。发版资产里必须带上打包脚本产出的 `latest.json` 和同版本安装包（`latest.json` 的 `url` 指向同 tag 的安装包；GitHub 资产名空白已转成点号）。
+**发版**：GitHub Release / tag / 上传资产要**每轮单独拿同意**，跟 git push 是两个独立的门。版本号要同时改 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处。发版资产里必须带上 `dist/` 中打包脚本产出的 `latest.json` 和同版本安装包（`latest.json` 的 `url` 指向同 tag 的安装包；GitHub 资产名空白已转成点号）。
 
 **软件更新不能绕过摘要**：客户端只读可信清单（GitHub Release 固定资产），下载前 `asset_is_verifiable` 必须同时要 64 位 hex SHA-256、`size > 0`、合法安装包名与 HTTPS URL，缺一项就拒绝下载且不落盘；下载后必须同时核对字节数与 SHA-256，不符删除半成品；`updater_install` 只执行 `VerifiedDownload` state 里校验过的路径。install 走 NSIS `/S /R` 并先 `timeout /t 2` 等当前进程退出，不要改回直接覆盖运行中的 exe。`bplayer_update` 存档必须带 `ver` 并白名单回落；跳过版本只抑制启动弹窗，不能连手动检查一起隐藏。
 
