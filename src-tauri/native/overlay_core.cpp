@@ -1053,10 +1053,30 @@ float4 PSMain(PSIn i) : SV_Target {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
+    // 非 owner 的兄弟窗只能靠 Z 序贴着宿主：检查它是否紧挨在 hostRoot 之上（GW_HWNDNEXT 是下面一个窗口）。
+    static bool cpuLayerAboveHost(HWND layer, HWND hostRoot) {
+        return layer && hostRoot && GetWindow(layer, GW_HWNDNEXT) == hostRoot;
+    }
+
+    // SetWindowPos 的 hWndInsertAfter 是「排在谁后面（更低）」；要位于 hostRoot 正上方，就插到当前紧邻 hostRoot 上方
+    // 的那个普通窗口后面。宿主已是普通窗口带顶端时（上方只剩 topmost 带）改用 HWND_TOP——非 topmost 窗放普通带顶端，
+    // 仍低于 topmost 带；绝不能把 topmost 句柄传给 hWndInsertAfter，否则自己也会被系统提升为 topmost。
+    static void placeCpuLayerAboveHost(HWND layer, HWND hostRoot, bool show) {
+        if (!layer || !hostRoot || !IsWindow(layer) || !IsWindow(hostRoot)) return;
+        HWND above = GetWindow(hostRoot, GW_HWNDPREV);
+        if (above && (GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) above = nullptr;
+        UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if (show) flags |= SWP_SHOWWINDOW;
+        SetWindowPos(layer, above ? above : HWND_TOP, 0, 0, 0, 0, flags);
+    }
+
     void runCpuPresenter() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         // 分层窗必须由实际调用 UpdateLayeredWindow 的线程创建；跨线程提交在 resize 等同步消息上会与渲染线程互等。
-        HWND layer = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        // 不能给跨线程窗口设 owner，也不能做桌面级 TOPMOST：前者会 attached input queue，关窗/激活时与 Bplayer 主线程互等；
+        // 后者在其他应用前置时仍悬在最上层。这里建普通非激活工具窗，由 placeCpuLayerAboveHost 在每次呈现/看守时
+        // 把它排到宿主(Bplayer 主窗)的正上方——mpv 视频子窗在其下，而任何盖住 Bplayer 的普通窗口也在它之上。
+        HWND layer = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                                      L"BplayerDanmakuCpuLayer", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
                                      GetModuleHandleW(nullptr), nullptr);
         bool shown = false;
@@ -1066,13 +1086,17 @@ float4 PSMain(PSIn i) : SV_Target {
         cpuReady_ = true;
         cpuCv_.notify_all();
         for (;;) {
-            // 暂停/空闲时没有新帧可等；用短超时仍持续看守宿主，最小化或关闭后不留下孤立置顶窗。
+            // 暂停/空闲时没有新帧可等；用短超时仍持续看守宿主：最小化/关闭就隐藏，主窗重新激活则把冻结画面连同
+            // 覆盖层一起提回主窗正上方（无 owner 关系时 Windows 只会把主窗提到普通窗口带顶端）。
             cpuCv_.wait_for(lk, std::chrono::milliseconds(40), [&] { return cpuStop_ || cpuJobReady_; });
             if (!cpuJobReady_) {
                 if (shown) {
                     const bool hostAlive = cpuOwnerRoot_ && IsWindow(cpuOwnerRoot_) &&
                                            IsWindowVisible(cpuOwnerRoot_) && !IsIconic(cpuOwnerRoot_);
                     if (!hostAlive && layerHwnd_) { ShowWindow(layerHwnd_, SW_HIDE); shown = false; }
+                    else if (hostAlive && layerHwnd_ && !cpuLayerAboveHost(layerHwnd_, cpuOwnerRoot_)) {
+                        placeCpuLayerAboveHost(layerHwnd_, cpuOwnerRoot_, false);
+                    }
                 }
                 if (cpuStop_) break;
                 continue;
@@ -1080,8 +1104,7 @@ float4 PSMain(PSIn i) : SV_Target {
             CpuPresentJob job = cpuJob_;
             cpuJobReady_ = false;
             lk.unlock();
-            // 覆盖层不持有主窗 owner（跨线程 owner 销毁会死锁），因此必须自己同步宿主生命周期与 Z 序。
-            // 宿主最小化/隐藏/销毁时立即隐藏，避免成为关闭播放器后仍在桌面背后跑的孤儿窗。
+            // 宿主最小化/隐藏/销毁时隐藏覆盖层，避免留下没有播放器的桌面孤儿弹幕。
             const bool hostPresent = cpuOwnerRoot_ && IsWindow(cpuOwnerRoot_) &&
                                      IsWindowVisible(cpuOwnerRoot_) && !IsIconic(cpuOwnerRoot_);
             if (!hostPresent) {
@@ -1093,8 +1116,9 @@ float4 PSMain(PSIn i) : SV_Target {
                 cpuCv_.notify_all();
                 continue;
             }
-            if (!shown && layerHwnd_) {
-                SetWindowPos(layerHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if (layerHwnd_ && (!shown || !cpuLayerAboveHost(layerHwnd_, cpuOwnerRoot_))) {
+                // Bplayer 被激活后 Windows 只把主窗提到普通窗口带顶端；没有 owner 关系，需要在下一帧把它重新排到主窗正上方。
+                placeCpuLayerAboveHost(layerHwnd_, cpuOwnerRoot_, true);
                 shown = true;
             }
             SIZE sz{job.width, job.height};

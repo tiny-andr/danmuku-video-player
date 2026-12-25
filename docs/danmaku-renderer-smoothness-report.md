@@ -1,3 +1,34 @@
+<!-- CPU-LAYER-ZORDER-ATTACHED-2026-12-25 -->
+## 2026-12-25 更正并修复：弹幕浮在所有软件顶层（已提交）
+
+**用户核对后的现象**：不是“只显示在 Bplayer 背后”，而是弹幕显示在**所有软件的顶层**。下方 12-24 21:25 段与计划旧状态把它写成“有意保留的桌面级置顶”，这个产品判断是错的；现在按 bug 修。复测 `f025408`（原 release exe，SHA-256 `2ED3FD14…F61B0FA3`）：CPU 层 `BplayerDanmakuCpuLayer` 的扩展样式 `0x080800A8` 含 `WS_EX_TOPMOST`，窗口枚举它在普通应用之上；真实桌面截图确认它同时盖在 Bplayer 视频和其后的其他软件上。
+
+**根因**：`overlay_core.cpp::runCpuPresenter` 创建了 `hwndParent=nullptr`、`WS_EX_TOPMOST` 的无 owner 分层 popup，并在 `!shown` 时 `SetWindowPos(HWND_TOPMOST)`。topmost 是桌面全局窗口带，不属于 Bplayer；所以它既不会随 Bplayer 被别的应用遮挡，也不会随 Bplayer 的窗口组进退。
+
+**修法（仅默认 CPU 层；旧 GPU 回退未改）**：`src-tauri/native/overlay_core.cpp`
+1. 分层窗改为普通非 topmost 的 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 工具窗，仍由实际调用 ULW 的提交线程创建，避免跨线程提交在 resize 等同步消息互等。
+2. `placeCpuLayerAboveHost(layer, hostRoot, show)` 把层插到 Bplayer 主窗（`GetAncestor(hwnd_, GA_ROOT)`，仅作 Z 序锚点）正上方：取 `above=GetWindow(hostRoot, GW_HWNDPREV)`；若 `above` 为空或本身是 topmost 窗，用 `HWND_TOP`（普通非 topmost 带顶端、仍低于所有 topmost），否则把 `layer` 插到 `above` 之下——最终 `GetWindow(layer, GW_HWNDNEXT)==hostRoot`。`SetWindowPos` 带 `SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER`，需要显示再加 `SWP_SHOWWINDOW`。
+3. 每次 ULW 呈现前若 `!shown` 或不再紧挨主窗上方就重排；暂停/空闲时提交线程每 40 ms 看守也做同一检查，所以 Bplayer 被重新激活后（Windows 只把主窗提到普通带顶端）弹幕最迟约 40 ms 贴回；宿主不可见/最小化继续 `ShowWindow(SW_HIDE)` 并跳过 ULW。
+4. **尝试过而否决的修法**：给跨线程分层窗直接 `CreateWindowExW(..., owner=cpuOwnerRoot_)`。实测进程卡死、连 `BringWindowToTop` 激活都挂住，故保持无 Win32 owner。现在不用 owner，改由显式 Z 序贴着宿主，同样达到“只在 Bplayer 之上、不压其他软件”的效果且关窗正常。
+
+**最终 release 实机验证**：`npm run build -- --no-bundle` 退出 0；`src-tauri/target/release/danmuku-video-player.exe` 12,497,408 字节，2026-12-25 23:10:40，SHA-256 `B0640E051762FEC260A3CDCB876685E24BCFFAFDBB5CBB59A154FF7380A66320`。正常生产模式启动，真实桌面 `CopyFromScreen` 截图 + 视频区域像素采样（白/黄=探针弹幕，洋红=普通非 topmost WinForms 覆盖窗，深蓝=探针视频底）：
+
+| 场景 | 窗口状态/像素实测（最终二进制；探针脚本、截图、轨迹为临时产物，已清理） | 结论 |
+|---|---|---|
+| Bplayer 前台播放 | 层 `topmost=False layered=True ex=0x080800A8`；`layer.GW_HWNDNEXT=Tauri Window`；视频区 white=1531、navy=88183 | 弹幕在视频之上、正常显示 |
+| 另一个普通应用窗在前台（不重叠） | 前台为另一进程的 WinForms 窗口；层仍直接位于 Bplayer 主窗之上；white=1518、yellow=144、navy=87828，实拍见得到白/黄弹幕 | 失焦但可见仍继续显示 |
+| Bplayer 重新回到前台 | 层自动贴回（`GW_HWNDNEXT` 仍是主窗）；white=1522、yellow=275、navy=87350 | 激活后不被自己的主窗盖住 |
+| 普通非 topmost 窗口完整盖住 Bplayer | 该窗前台；采样区 100% 洋红：magenta=91800，white=0、yellow=0、navy=0；层本身仍非 topmost | 不再浮在覆盖它的软件上面 |
+| 同一普通窗口只盖住右半 | 左半仍显示 Bplayer 视频与白字（white=1295、navy=42040）；右半全洋红（magenta=45150、white/yellow/navy=0）；实拍可见弹幕在遮挡边界被整段盖住 | 层属于 Bplayer 的显示范围，不是桌面浮层 |
+| 覆盖窗关闭/Bplayer 重新激活 | 层与主窗相邻，white=1518、yellow=789、navy=86159 | 恢复显示 |
+| 最小化 Bplayer | 层 `visible=False` | 自动隐藏 |
+| 还原并回到前台 | 层 `visible=True`、直接在主窗上方；white=675、yellow=1051、navy=87522 | 弹幕随画面回来 |
+| 向主窗发 `WM_CLOSE` | 约 0.32 s 正常退出，帧轨迹 444,362 字节已落盘，残留 danmaku/mpv 进程 0 | 不再挂死、无孤儿窗 |
+
+**自动回归**：`npm run test:regression` **17/17 PASS**（含 native-lanes/clock/timeline/trace/native-danmaku 等）。`cargo test --lib` 第一次与回归并发跑时 80 passed / 1 failed（`testctl::tests::concurrent_connection_cap`，时序断言拿到 `Null` 而非 `E_BUSY`）；该用例单独重跑通过，随后无并发负载完整重跑 **81 passed; 0 failed**。未改 Rust/JS，本次没有重新跑 E2E/focus/playwright，也没有重新打包 NSIS 或采流畅度轨迹；Z 序修复本身不改变精灵烘焙/混合/ULW 热路径，但流畅度数据不得冒充修复后的新测量。探针视频、临时截图、脚本、轨迹与隔离 WebView 数据都在 `tmp/zorder-repro/`，不属于产品产物，收尾已清理。
+
+---
+
 <!-- USER-SCREENSHOT-CORRECTION -->
 ## 用户实拍纠正：可见字形与外层生命周期（2026-12-24 21:25）
 
