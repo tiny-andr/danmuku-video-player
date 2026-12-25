@@ -1,5 +1,54 @@
+<!-- UX-CONTROLBAR-UNDERLAY-2026-12-25 -->
+## 2026-12-25 UX 候选：播放控件条卡顿 & 缩放/全屏瞬间露壁纸（工作区改动，未提交、手感/缩放待用户实机验收）
+
+**状态边界**：上一节 Z 序 bug 的用户验收结论已同步到计划/报告；本节是之后新增的两个 UX 优化，改动留在工作区（HEAD 仍为 `90582e5`），没有重打 NSIS，没有 push/发版。自动化与真实窗口探针能证明下面列出的可观测事实；用户主观的控件跟手性、拖动缩放/全屏的瞬时观感尚未取得实机反馈，不写成“已修复验收”。
+
+### 1. 控件条为什么肉
+
+- **已确认的结构**：截图里的粉色进度条、播放/音量/设置/全屏按钮是 Artplayer 的 DOM，跑在盖着 mpv 的透明 WebView2 里，不是 mpv 原生 OSD。`miniProgressBar` 下隐藏态不是 `opacity:0`，而是 `.art-bottom` 恒 `opacity:1`、背景变 `none`，`.art-controls/.art-progress` 用 `transform: translateY(52.5px)→0` 做 0.20 s 过渡；改动前 `computed` 为 `.art-bottom {transition: all 0.2s}`、`.art-controls {transition: transform 0.2s}`，无 `will-change`。因此每次出现/收起都要把整块透明底栏临时提层、重算/重栅格，再与视频/原生弹幕/其他透明 WebView 内容抢合成。
+- **并发的原生开销（代码确认）**：默认 CPU 弹幕渲染线程原来沿用旧 GPU 实验的 `HighQoS + DCompositionBoostCompositorClock(true) + THREAD_PRIORITY_TIME_CRITICAL`，提交线程 `THREAD_PRIORITY_HIGHEST`，整个播放期间在进程内抢调度/合成器资源；每帧还把两块 DIB 之一的整块先 `memset(0)`（4K BGRA ≈33 MB/帧，165 Hz ≈5.5 GB/s 纯写），再只画几十条 sprite。GPU 3D 占用没测，不能把问题归因于“mpv 解码慢”或单一原因。
+- **探针能说明到哪一步**：改动前用真实 release + 生产模式 + 合成 960×540测试卡/120 条 XML 弹幕，CDP 每 rAF 记时（165 Hz，1280×860，DPR1）。改前各阶段 P50 都约 6.1 ms，只有“鼠标连续移动使控件出现”这一阶段录到 1 次 12.2 ms 长拍（744 帧里 >8 ms 1 帧），其余阶段最大 6.2 ms。也就是说 WebView 主线程并没有普遍卡死，不能用 rAF 单独量化 DWM 实际呈现延迟或证明用户感知的卡顿全部由它解释；优化因此同时减少底栏合成开销和原生 CPU/调度/带宽争用。
+- **落地改动**：
+  1. `src/index.html` 覆盖规则：`#player .art-video-player .art-bottom { transition:none }`；只对 `.art-controls`、`.art-progress` 常驻 `will-change:transform; backface-visibility:hidden`，`transition-duration:.16s`。不改 vendor 文件；不给整块播放器或 `.art-bottom` 常驻提层，避免多一块播放器大小的合成层显存；不触碰原生弹幕窗口。
+  2. `overlay_core.cpp` 新增 `RenderThreadQos::updateCpu`：默认 CPU 路径仅 HighQoS + `THREAD_PRIORITY_ABOVE_NORMAL`（暂停/隐藏/空闲恢复自动），不 boost 合成器时钟、不 `TIME_CRITICAL`；`runCpuPresenter` 由 `HIGHEST` 降为 `ABOVE_NORMAL`。旧 GPU 回退的 `update()` 未改。
+  3. `drawAndPresentCpu` 的整屏清零改为两块交替 DIB 各自的脏矩形表 `cpuDirty_[2]`：每次写 sprite 像素之前记录裁剪后的实际写入矩形，下一帧只把该 slot 上帧写过的行清零；空内容帧也会清干净，槽位缓冲预留在初始化时 `reserve(192)`。尺寸变化时 `ensureCpuTarget` 新建的两块 DIB 已整块清零并重置脏表，释放时也清空。
+- **优化后探针（最终二进制，合成低密度探针）**：
+
+| 阶段 | 改前 rAF 帧数 / P50 / 最大 / >8 ms | 最终构建 rAF 帧数 / P50 / 最大 / >8 ms |
+|---|---|---|
+| 静置、控件隐藏 | 414 / 6.10 / 6.20 ms / 0 | 415 / 6.10 / 6.70 ms / 0 |
+| 鼠标移动、控件显示 | 744 / 6.10 / **12.20 ms** / 1 | 744 / 6.10 / 6.40 ms / 0 |
+| 停手自动收起 | 827 / 6.10 / 6.20 ms / 0 | 826 / 6.10 / 6.30 ms / 0 |
+| 再次移入显示 | 498 / 6.10 / 6.20 ms / 0 | 497 / 6.10 / 6.30 ms / 0 |
+
+  最终探针起止 `computed`：隐藏态 `.art-bottom` transition `none`/无背景，controls/progress `translateY(52.5px)`；鼠标移入后为 `matrix(1,0,0,1,0,0)` 且底栏渐变显示；停手后回到 52.5px/无背景。后几次运行进入鼠标阶段前控件已是 hover，`hoverChanges` 记 0 是初态，不是没切换；隐藏/显示样式与 class 转换确实录到。原生弹幕统计改前 `frames=1119, interval P50=6.0601 ms, P95=6.1291 ms`；最终 `frames=1126, framesWithContent=1125, P50=6.0599 ms, P95=6.1320 ms, presentFailures=0, droppedSamples=0, deviceRebuilds=0`。这只说明合成探针的节拍未回退；没有做干净失焦后台 S1–S7 长测，也不能把 rAF 6.1 ms 当成 GPU 呈现/输入到像素延迟。
+
+### 2. 缩放/全屏瞬间为什么露壁纸，怎么垫住
+
+- **根因**：主窗 `transparent:true` 且 `#pageBg` 用 `clip-path` 挖洞让独立 mpv 子窗透出。窗口被系统拉大/切全屏时，新客户区先出现；`window.resize` 之后的 JS→Tauri invoke→`MoveWindow(mpvHost)` 是异步链，mpv 宿主的旧矩形追不上新外框，进入全屏还要等原生切换 Promise 返回后才加 `bplayer-native-fs` 重算矩形。透明洞/未覆盖区域下面没有应用自己的不透明内容，合成器就显示桌面壁纸。只在 JS 里把洞临时补黑会连带遮住 mpv 视频，且仍晚于第一拍原生 resize，不够。
+- **最终实现（`hostwnd.rs`）**：主窗背后加独立顶层 `BplayerBlackBackdrop` 实心窗，`WS_POPUP`、`WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE`（`ex=0x080000A0`，**非 topmost、非 layered、无 owner、不进任务栏、不接输入**），类背景刷 `BLACK_BRUSH`。它在 `create_host` 的主线程里创建，给主窗装 WndProc 子类：原消息全部转发，在 `WM_WINDOWPOSCHANGED/WM_SIZE/WM_MOVE/WM_ACTIVATE/WM_SHOWWINDOW` 后按 `GetClientRect + ClientToScreen` 把黑窗用 `SetWindowPos(backdrop, main_hwnd, clientX, clientY, w, h, SWP_NOACTIVATE|SWP_SHOWWINDOW)` 插到主窗正下方；主窗隐藏/最小化就藏，还原或重新激活先回主窗下面。主窗已显示后才建宿主时由 `create_host` 显式首同步；`WM_NCDESTROY` 恢复原 WndProc、销毁黑窗。
+- **失败路线（保留在代码注释/AGENTS）**：第一版把同一黑刷做成主窗的 `WS_CHILD`，枚举可见、在宿主下面，强制无效化/重绘后真实屏幕截图里洞下仍是后方应用文字/壁纸；透明 WebView 的洞并不会把被兄弟窗覆盖的 GDI 子窗合成出来。随后用临时真实弹出窗+红色测试刷证实“独立顶层实心窗插在主窗后”确实可见（洞内采样 R255/G17/B22，黑刷则是统一 RGB15,17,22），才改成上面成品形态。
+
+| 最终 release 真实窗口检查（探针独占临时目录，生产模式） | 结果 |
+|---|---|
+| 启动播放约 7 s，顶层窗口枚举（自顶向下） | `BplayerDanmakuCpuLayer` → `Tauri Window` → `BplayerBlackBackdrop`；黑底 `visible=True, ex=0x080000A0`，矩形 `(640,281)-(1920,1141)` = 主窗客户区 `1280×860`，`ex=0x080000A0` 不含 `WS_EX_TOPMOST` |
+| 正常播放纯色测试卡 | 屏幕实采中心彩条颜色未变（绿/蓝/品红/青/蓝），黑底没有盖住 mpv/控件；这里只验证遮挡关系，不拿合成色卡当 HDR/真实片色彩验收 |
+| 临时隐藏 mpv 宿主（模拟整块视频面尚未跟上，保留透明洞与页面） | 窗口内部等距采样 **12920/12920** 全为 `RGB(15,17,22)`（`#0f1116`，应用统一近黑）；未出现壁纸、后方文章或应用文字。纯黑衬底经页面原有暗色层后实际观感就是应用同款深底，而不是桌面透出 |
+| 对主窗 `SetWindowPos` 直接改尺寸（`ok=True`，不先等前端） | **函数返回当拍**黑底 `(708,301)-(1812,1022)` 已等于主窗新客户区 `1104×721`；同一刻 mpv 宿主仍是旧矩形 `(726,384)-(1970,1084)`，还越出新窗口右边。等约 0.65 s 后 mpv 宿主收紧为 `(761,384)-(1758,945)`，黑底继续精确匹配。证明原生衬底先于滞后宿主接管新露出的区域 |
+| 上述改尺寸后隐藏 mpv 宿主再实拍 | 内部按比例取 5 点全为 `#0f1116`；主色统计 8500/8840 为 `RGB(15,17,22)`，其余只是底栏/页面渐变与圆角边少量过渡色；截图里窗口内不再透出后方窗口内容（窗口圆角外仍可见桌面，属正常外形） |
+| 最小化 / 还原主窗 | 最小化后主窗 `IsIconic=True`、黑底 `visible=False`；还原后黑底 `visible=True` 且与客户区 `match=True` |
+| 向主窗发 `WM_CLOSE` | `probeExited=True`，残留 `danmuku-video-player`/`mpv` 进程 0；子类化未阻碍正常退出 |
+
+**取舍与未测**：黑底是系统实心刷窗口，没有自管位图、不启线程、不占 WebView 主线程，但 DWM 为全客户区顶层窗维护的合成表面可能占显存/系统内存，本次没量它的常驻字节，4K 全屏也不是内存实测项。原生多显示器跨 DPI、极慢磁盘/显卡驱动下的实时手感、其他 topmost 软件压住 Bplayer 的桌面场景未再全量复测；原生跟随只处理本进程主窗的消息，不尝试覆盖其他软件或桌面级置顶。
+
+**验证与构建**：最终 `npm run build -- --no-bundle` 退出 0；`src-tauri/target/release/danmuku-video-player.exe` 12,495,872 字节，2026-12-25 23:56:18，SHA-256 `D33E493E2B3947C1B45452B4419FE09EC17CB9414042740868D497E07B1BFD9F`。`cargo test --lib` **81 passed / 0 failed**；`npm run test:regression` **17/17 PASS、0 FAIL**（含 native lanes/clock/timeline/trace、native-danmaku、mpv-fullscreen、gate、mock-mpv 等），未改测试去放宽断言。探针、合成视频/XML、截图、日志和隔离 WebView 数据都在 `tmp/ux-probe/`，全部为临时资产，收尾删除；当前只保留源码/文档改动，等待用户先在实机试控件跟手性与缩放/全屏观感。
+
+---
+
 <!-- CPU-LAYER-ZORDER-ATTACHED-2026-12-25 -->
-## 2026-12-25 更正并修复：弹幕浮在所有软件顶层（已提交）
+## 2026-12-25 更正并修复：弹幕浮在所有软件顶层（提交 `90582e5`，用户验收通过）
+
+**验收结论**：用户 2026-12-25 实机确认该 bug 已修复并验收通过。
 
 **用户核对后的现象**：不是“只显示在 Bplayer 背后”，而是弹幕显示在**所有软件的顶层**。下方 12-24 21:25 段与计划旧状态把它写成“有意保留的桌面级置顶”，这个产品判断是错的；现在按 bug 修。复测 `f025408`（原 release exe，SHA-256 `2ED3FD14…F61B0FA3`）：CPU 层 `BplayerDanmakuCpuLayer` 的扩展样式 `0x080800A8` 含 `WS_EX_TOPMOST`，窗口枚举它在普通应用之上；真实桌面截图确认它同时盖在 Bplayer 视频和其后的其他软件上。
 

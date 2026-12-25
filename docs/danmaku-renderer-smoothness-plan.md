@@ -2,7 +2,9 @@
 
 > **供执行代理使用：** REQUIRED SUB-SKILL：使用 `superpowers:executing-plans` 逐任务执行本计划，或使用 `superpowers:subagent-driven-development` 分派任务；每一步用 `- [ ]` 追踪。不要只阅读计划就宣称完成。
 
-> **落地状态（2026-12-25 最新，Z 序修复已提交）：** 用户纠正了上一版状态段的误判：实际不是“弹幕只显示在 Bplayer 背后”，而是 **`f025408` 的弹幕浮在所有软件顶层**——切到终端/浏览器时弹幕仍盖在它们上面，这是用户反馈要修的 bug。现已把默认 CPU 分层窗从无 owner 的桌面级 `WS_EX_TOPMOST` 改为普通非 topmost 工具窗，由提交线程保持它紧挨 Bplayer 主窗正上方：视频在其下、盖住 Bplayer 的普通窗口在它之上、最小化隐藏、重新激活即贴回；详见 report 顶部 2026-12-25 段与 `docs/modules.md` §3.16。该修复已提交，未重打安装包、未重采流畅度轨迹；分支 `Danmaku-Plugin-Optimization` 未 push、未发版。
+> **落地状态（2026-12-25 最新，Z 序修复已提交且用户验收通过）：** 用户纠正了上一版状态段的误判：实际不是“弹幕只显示在 Bplayer 背后”，而是 **`f025408` 的弹幕浮在所有软件顶层**——切到终端/浏览器时弹幕仍盖在它们上面，这是用户反馈要修的 bug。现已把默认 CPU 分层窗从无 owner 的桌面级 `WS_EX_TOPMOST` 改为普通非 topmost 工具窗，由提交线程保持它紧挨 Bplayer 主窗正上方：视频在其下、盖住 Bplayer 的普通窗口在它之上、最小化隐藏、重新激活即贴回；详见 report 顶部 2026-12-25 段与 `docs/modules.md` §3.16。该修复已提交（`90582e5`）并由用户实机验收通过（2026-12-25，“那个 bug 验收通过”）；未重打安装包、未重采流畅度轨迹；分支 `Danmaku-Plugin-Optimization` 未 push、未发版。
+>
+> **后续 UX 候选（2026-12-25，工作区未提交，待用户实机验收）**：① 播放控件条（透明 WebView2 内的 Artplayer DOM）卡顿：去掉底栏无意义的 opacity `transition:all`、只常驻提升 `.art-controls/.art-progress` 两个滑动层并缩短 transform 过渡；原生 CPU 弹幕线程降为温和 QoS/`ABOVE_NORMAL`，热路径从整屏 `memset` 改为按两块交替 DIB 各自上一帧 sprite 脏矩形清零。合成探针最终各阶段 rAF P50≈6.10 ms、最大≤6.7 ms、>8 ms 0 帧；原生探针 P50≈6.06/P95≈6.13 ms、presentFailures=0。rAF 不等于真实呈现或手感，待用户试用。② 拖拽缩放/切全屏瞬间露桌面：原生独立顶层非 topmost 黑底 `BplayerBlackBackdrop` 由主窗 WndProc 子类按客户区同步贴着主窗背后，不盖视频；mpv 宿主隐藏/滞后时洞内实采统一近黑 `#0f1116`，主窗 resize 返回当拍黑底已到位而 mpv 宿主仍为旧矩形。细节与实测边界见 report 顶部 UX 段、`docs/modules.md` §3.5/§3.16。最终 release 单测 81/81、Node 回归 17/17；这两个 UX 项目前是“已实现+自动化/探针通过，真实手感与缩放瞬时观感待用户验收”。
 >
 > 滚动效果本身：用户 2026-12-24 已实际使用确认基本达到 PotDanmaku 的阶段；以下是该版本（桌面置顶形态）的历史状态。本计划下方 Task 1–8 正文保留为开工时的原始设计、步骤与验收底稿（未逐项回勾）；历史 D3D/D2D/DComp 热路径在开发中被实测推翻并由 CPU 合成方案取代，失败证据与未决项以 report 及本状态段为准。
 
@@ -14,7 +16,8 @@
 | 完整时间轴、后台排布、稳定车道 | **已实现** | `LayoutWorker` 后台构建不可变 `Timeline`，一次测宽/定道；渲染线程只二分取在屏条目 |
 | 原生队列、跳播/暂停/倍速、DOM 回退 | **已实现并保留** | 前端完成屏蔽/去重/密度；原生路径整份下发，DOM 回退保留窗口化；`cargo test`/Node 回归曾通过，最终可见版未重新全套复测 |
 | 彩色弹幕的实际绘制 | **已实现，路线改为 CPU 预乘精灵** | 后台 DirectWrite `DrawTextLayout` 生成实心彩色字形，恢复覆盖率后重建合法预乘 Alpha；黑色描边由字形覆盖率向外膨胀生成，只垫在填充下面。渲染线程把彩色精灵混合进两块交替 DIB，独立提交线程异步 `UpdateLayeredWindow`，不再让 D3D11/D2D/DXGI `Present` 的失焦背压卡住出帧 |
-| 覆盖层 Z 序与生命周期 | **`f025408` 为桌面置顶（已认定为 bug）；2026-12-25 提交已改为贴着 Bplayer 的普通层** | `f025408` 的分层窗无 owner 且带 `WS_EX_TOPMOST`，实测压在 Bplayer、WindowsTerminal、Edge 等所有普通应用之上（旧状态段误称“有意保留”）。现改为 `WS_EX_LAYERED｜WS_EX_NOACTIVATE｜WS_EX_TRANSPARENT｜WS_EX_TOOLWINDOW` **不含 topmost**，提交线程按宿主 Z 序把它插在 Bplayer 主窗正上方：mpv/WebView 在其下，普通第三方应用前置时在其上并与 Bplayer 一起遮挡弹幕，不抢焦点不拦截鼠标。宿主最小化时层 `visible=False`，恢复/回前台后贴回主窗上方；关闭实测约 0.3 s 正常退出、无残留窗/进程。跨线程设 Win32 owner 的试验会挂死，已弃用。多显示器跨 DPI、其他 topmost 窗仍由系统 Z 序决定，未全量验证 |
+| 覆盖层 Z 序与生命周期 | **`f025408` 为桌面置顶（已认定为 bug）；`90582e5` 改为贴着 Bplayer 的普通层，用户验收通过** | `f025408` 的分层窗无 owner 且带 `WS_EX_TOPMOST`，实测压在 Bplayer、WindowsTerminal、Edge 等所有普通应用之上（旧状态段误称“有意保留”）。现改为 `WS_EX_LAYERED｜WS_EX_NOACTIVATE｜WS_EX_TRANSPARENT｜WS_EX_TOOLWINDOW` **不含 topmost**，提交线程按宿主 Z 序把它插在 Bplayer 主窗正上方：mpv/WebView 在其下，普通第三方应用前置时在其上并与 Bplayer 一起遮挡弹幕，不抢焦点不拦截鼠标。宿主最小化时层 `visible=False`，恢复/回前台后贴回主窗上方；关闭实测约 0.3 s 正常退出、无残留窗/进程。跨线程设 Win32 owner 的试验会挂死，已弃用。多显示器跨 DPI、其他 topmost 窗仍由系统 Z 序决定，未全量验证 |
+| 2026-12-25 后续 UX（控件条/全屏露底） | **候选已实现，自动化与真实窗口探针通过；用户实机手感/缩放待验收，工作区未提交** | 控件 CSS 合成优化 + CPU 弹幕温和 QoS/脏矩形清屏；原生黑底顶层窗随主窗客户区同步移动/隐藏。详见 report 顶部 UX 段；不改弹幕算法/队列/DOM 回退 |
 | 诊断、文档与失败史 | **已记录** | 保留有界帧轨迹、时钟/时间轴/轨迹自测、计划与报告；报告顶部已记录旧 D3D/D2D 构建真实片仅约 64.6 fps、用户截图的灰白空心字、落在窗口背后及关闭残留问题与修正 |
 
 **当前产品边界（2026-12-25 修复后）：** 弹幕层仍是独立分层工具窗而非 mpv/子 HWND 内的绘制，但它现在只贴在 Bplayer 主窗正上方，随宿主一起被普通前置应用遮挡、最小化即隐藏；**不再悬在其他软件顶层**。残留的旧 GPU 回退（`BPLAYER_NATIVE_DANMAKU_CPU_LAYER=0`）仍是 DComp 路径，另有自己的宿主边界，不在本次 CPU 默认修复与实测范围内。

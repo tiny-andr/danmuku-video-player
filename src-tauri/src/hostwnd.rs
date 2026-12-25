@@ -9,23 +9,39 @@
 //   实测「后建的子窗口默认排在已有兄弟窗口下面」，顺序会被 WebView2 重建容器之类
 //   的操作改变，所以创建后与每次布局都显式 `HWND_BOTTOM` 一次（`keep_bottom`）。
 //
-// 黑底用窗口类的 `BLACK_BRUSH`：mpv 还没出画（idle / 换片黑屏 / 视频暂停在第一帧前）
-// 时宿主是纯黑，而不是残留的上一帧像素；也不需要自己处理 WM_ERASEBKGND。
+// 黑底由独立的 `BplayerBlackBackdrop` 原生弹出窗承担，位置紧跟主窗背后（见下）。
+// 它和宿主窗口是两件事：宿主是 mpv 的容器，黑底是主窗透明区域的底层衬底。
 //
 // 线程约束：`CreateWindowExW` 的父窗口在主线程（Tauri 事件循环）上，必须由主线程创建
-// 子窗口 —— 调用方（lib.rs）负责先 `run_on_main_thread` 再调这里。
+// 子窗口 —— 调用方（lib.rs）负责先 `run_on_main_thread` 再调这里。黑底与主窗的子类化
+// 也在同一线程完成，避免跨线程窗口消息互等。
 
-use windows_sys::Win32::Foundation::{GetLastError, HWND, HINSTANCE, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use windows_sys::Win32::Foundation::{
+    GetLastError, HWND, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetStockObject, BLACK_BRUSH};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, MoveWindow,
-    RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_BOTTOM, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE, WNDCLASSEXW,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic,
+    IsWindow, IsWindowVisible, MoveWindow, RegisterClassExW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_WNDPROC, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_MOVE, WM_NCDESTROY, WM_SHOWWINDOW,
+    WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 /// 窗口类名。注册后全局唯一，重新初始化 mpv 时复用同一个类。
 const CLASS_NAME: &str = "BplayerMpvHost";
+
+/// 主窗背后的原生黑底（见 `sync_backdrop`）。只建一次，主窗销毁时一并销毁；重新初始化
+/// mpv 时复用，所以用进程级原子句柄而不是挂在会销毁的宿主窗口上。
+const BACKDROP_CLASS: &str = "BplayerBlackBackdrop";
+static BACKDROP: AtomicIsize = AtomicIsize::new(0);
+
+/// 主窗安装的 WndProc 子类；非 0 表示已安装，值是原来的 WndProc。
+static MAIN_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
 /// Win32「类已注册」错误码：第二次 `create_host`（mpv 重新初始化）必然撞到，属正常。
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
@@ -40,7 +56,8 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // 宿主窗口不处理任何消息：背景由 hbrBackground 擦，画面由 mpv 的子窗口画。
+    // 宿主窗口不处理任何消息：背景由 hbrBackground 擦，画面由 mpv 的子窗口画；
+    // 黑底弹出窗也只靠类画刷擦背景，不处理输入。
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -72,7 +89,169 @@ fn register_class(hinst: HINSTANCE) -> Result<(), String> {
     Ok(())
 }
 
-/// 在 `parent_hwnd` 里建宿主子窗口，并压到 z-order 最底。返回 HWND（isize）。
+/// 注册主窗背后那块纯黑衬底的窗口类。用实心 `BLACK_BRUSH`，不占位图、不跑绘制循环。
+fn register_backdrop_class(hinst: HINSTANCE) -> Result<(), String> {
+    let class = wide(BACKDROP_CLASS);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: unsafe { GetStockObject(BLACK_BRUSH) },
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(format!("RegisterClassExW(黑底) 失败（错误码 {err}）"));
+        }
+    }
+    Ok(())
+}
+
+/// 建一块**独立顶层**纯黑弹出窗（初始隐藏，不激活、不接输入、不占任务栏）。
+///
+/// 为什么不是主窗的 WS_CHILD：主窗是 transparent，WebView2 的透明洞下面只透出
+/// 顶层窗口的合成结果；实测同进程的 GDI 子窗即使在 z-order 里、可见并强制重绘也
+/// 不会出现在洞里（壁纸/后面的应用照样透出）。独立的实心顶层窗由 DWM 当普通窗口
+/// 合成，放在主窗正下方就能透过透明洞显示，黑色经页面暗色渐变后是统一的近黑底。
+/// 不用 topmost、不设 owner：黑底只垫在 Bplayer 背后，不能压到别的软件上。
+fn create_backdrop(hinst: HINSTANCE) -> Result<isize, String> {
+    let class = wide(BACKDROP_CLASS);
+    let title = wide("BplayerBlackBackdrop");
+    let raw = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        )
+    };
+    if raw.is_null() {
+        return Err(format!(
+            "CreateWindowExW 创建黑底窗口失败（错误码 {}）",
+            unsafe { GetLastError() }
+        ));
+    }
+    let raw = raw as isize;
+    BACKDROP.store(raw, Ordering::Release);
+    Ok(raw)
+}
+
+unsafe fn hide_backdrop() {
+    let backdrop = BACKDROP.load(Ordering::Acquire);
+    if backdrop != 0 && IsWindow(backdrop as HWND) != 0 {
+        ShowWindow(backdrop as HWND, SW_HIDE);
+    }
+}
+
+/// 让黑底精确贴着主窗背后：位置/大小取主窗**客户区**（物理像素），z-order 插在主窗
+/// 之后（SetWindowPos 的 insertAfter=主窗 = 紧贴其下）。主窗隐藏或最小化时跟着藏。
+/// 只在主线程窗口消息里调用：缩放/原生全屏/还原时 WM_SIZE/WM_WINDOWPOSCHANGED 与实际
+/// 客户区变更同拍，DWM 下一帧合成前黑底已经盖住新客户区，不等前端 JS/IPC。
+unsafe fn sync_backdrop(main_hwnd: HWND, becoming_visible: bool) {
+    let backdrop = BACKDROP.load(Ordering::Acquire);
+    if backdrop == 0 || IsWindow(backdrop as HWND) == 0 {
+        return;
+    }
+    let backdrop = backdrop as HWND;
+    // WM_SHOWWINDOW 在可见位真正置上前送达：此时 IsWindowVisible 还可能为 false，
+    // 但调用方用 wparam!=0 明确告知正在显示，必须直接摆好并显示黑底，否则首次启动
+    // 会一直藏着，直到下一次位置/激活消息才补出来。
+    if (!becoming_visible && IsWindowVisible(main_hwnd) == 0) || IsIconic(main_hwnd) != 0 {
+        ShowWindow(backdrop, SW_HIDE);
+        return;
+    }
+    let mut rc: RECT = std::mem::zeroed();
+    if GetClientRect(main_hwnd, &mut rc) == 0 {
+        return;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        ShowWindow(backdrop, SW_HIDE);
+        return;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    if ClientToScreen(main_hwnd, &mut origin) == 0 {
+        return;
+    }
+    SetWindowPos(
+        backdrop,
+        main_hwnd,
+        origin.x,
+        origin.y,
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+}
+
+/// 主窗 WndProc 子类：只观察消息，不改消息本身，全部交还原 WndProc。
+/// 主窗被激活/置顶、拖拽缩放、原生全屏进出、最小化/还原都会经过这里，原生层同步跟随，
+/// 不依赖前端定时器或 IPC。子类化只在已经属于主线程的 create_host 里安装。
+unsafe extern "system" fn main_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig = MAIN_ORIG_WNDPROC.load(Ordering::Acquire);
+    if msg == WM_NCDESTROY {
+        // 主窗销毁：先拆掉黑底与原 WndProc，别再往将失效的窗口发 SetWindowPos。
+        let backdrop = BACKDROP.swap(0, Ordering::AcqRel);
+        MAIN_ORIG_WNDPROC.store(0, Ordering::Release);
+        if orig != 0 {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig);
+        }
+        let result = if orig != 0 {
+            let prev: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig);
+            CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        };
+        if backdrop != 0 && IsWindow(backdrop as HWND) != 0 {
+            DestroyWindow(backdrop as HWND);
+        }
+        return result;
+    }
+    let result = if orig != 0 {
+        let prev: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig);
+        CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+    match msg {
+        WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_ACTIVATE => sync_backdrop(hwnd, false),
+        WM_SHOWWINDOW => {
+            if wparam == 0 {
+                hide_backdrop();
+            } else {
+                sync_backdrop(hwnd, true);
+            }
+        }
+        _ => {}
+    }
+    result
+}
+
+/// 在 `parent_hwnd` 里建 mpv 宿主子窗口并压到子窗最底；同时准备主窗背后的原生黑底。
+/// 返回宿主 HWND（isize）。必须在主线程调用。
 pub fn create_host(parent_hwnd: isize) -> Result<isize, String> {
     if parent_hwnd == 0 {
         return Err("父窗口 HWND 为空".to_string());
@@ -82,6 +261,25 @@ pub fn create_host(parent_hwnd: isize) -> Result<isize, String> {
         return Err("GetModuleHandleW 返回空句柄".to_string());
     }
     register_class(hinst)?;
+    register_backdrop_class(hinst)?;
+    let main = parent_hwnd as HWND;
+    if BACKDROP.load(Ordering::Acquire) == 0 || !is_window(BACKDROP.load(Ordering::Acquire)) {
+        create_backdrop(hinst)?;
+    }
+    if MAIN_ORIG_WNDPROC.load(Ordering::Acquire) == 0 {
+        let proc = main_subclass_proc as *const () as usize as isize;
+        let prev = unsafe { SetWindowLongPtrW(main, GWLP_WNDPROC, proc) };
+        if prev == 0 {
+            return Err(format!(
+                "SetWindowLongPtrW 安装主窗黑色衬底跟随失败（错误码 {}）",
+                unsafe { GetLastError() }
+            ));
+        }
+        MAIN_ORIG_WNDPROC.store(prev, Ordering::Release);
+    }
+    // create_host 可能在主窗已经显示之后才被调用（例如带片源启动），不会再有 WM_SHOWWINDOW；
+    // 安装完子类立刻按当前客户区把黑底摆到主窗背后。主窗还没显示时这里保持隐藏。
+    unsafe { sync_backdrop(main, false) };
 
     let class = wide(CLASS_NAME);
     let title = wide("BplayerMpvHost");
@@ -96,7 +294,7 @@ pub fn create_host(parent_hwnd: isize) -> Result<isize, String> {
             0,
             1,
             1,
-            parent_hwnd as HWND,
+            main,
             std::ptr::null_mut(),
             hinst,
             std::ptr::null(),
@@ -163,22 +361,14 @@ pub fn set_visible(hwnd: isize, visible: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// 把宿主窗口压回兄弟窗口的最底层。已经是底层时是一次无副作用的重排（不闪）。
+/// 把 mpv 宿主压回所有子窗最底（WebView2 之下）。黑底是独立顶层窗，不在这里移动：
+/// 它只在主窗背后，不能被宿主压到最底的那一步卷进子窗 z-order。
 pub fn keep_bottom(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd as HWND,
-            HWND_BOTTOM,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-    };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let _ = unsafe { SetWindowPos(hwnd as HWND, HWND_BOTTOM, 0, 0, 0, 0, flags) };
 }
 
 /// 句柄是否还是有效窗口（重新初始化前判断要不要重建）。
@@ -189,7 +379,7 @@ pub fn is_window(hwnd: isize) -> bool {
     unsafe { IsWindow(hwnd as HWND) != 0 }
 }
 
-/// 销毁宿主窗口。mpv 的子窗口是它的子级，会随之销毁。
+/// 销毁 mpv 宿主窗口。mpv 的子窗口是它的子级，会随之销毁；主窗背后的黑底不在此销毁。
 pub fn destroy(hwnd: isize) -> Result<(), String> {
     if hwnd == 0 {
         return Ok(());
@@ -213,6 +403,7 @@ mod tests {
     #[test]
     fn class_name_and_wide_encoding_are_well_formed() {
         assert_eq!(CLASS_NAME, "BplayerMpvHost");
+        assert_eq!(BACKDROP_CLASS, "BplayerBlackBackdrop");
         let w = wide("ab");
         assert_eq!(w, vec![b'a' as u16, b'b' as u16, 0]);
         assert_eq!(wide("").len(), 1);

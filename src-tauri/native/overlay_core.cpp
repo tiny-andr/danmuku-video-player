@@ -141,6 +141,23 @@ struct RenderThreadQos {
             }
         }
     }
+    // CPU 预乘精灵路径的渲染线程只做内存混合，不碰 D3D/DWM 队列。不能沿用旧 GPU 实验的
+    // TIME_CRITICAL + DCompositionBoostCompositorClock：那会在整个播放期间抢占 WebView2/输入线程与合成器节拍，
+    // 肉眼就是播放控件条点击、滑出/收起都发肉。这里只保留“失焦时别被降成 EcoQoS”的 HighQoS 请求和温和的
+    // ABOVE_NORMAL（仍高于普通线程，但低于 HIGHEST/TIME_CRITICAL），暂停/隐藏立刻交还系统自动。
+    void updateCpu(bool high) {
+        if (high) {
+            if (mode != 1 && mode != 2) mode = setRenderThreadHighQos(true) ? 1 : 2;
+            if (!cpuBoosted && SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) cpuBoosted = true;
+        } else {
+            if (mode != 0 && mode != 2) mode = setRenderThreadHighQos(false) ? 0 : 2;
+            if (cpuBoosted) {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                cpuBoosted = false;
+            }
+        }
+    }
+
     ~RenderThreadQos() {
         if (compositorBoosted) setCompositorBoost(false);
         if (mode == 1) setRenderThreadHighQos(false);
@@ -1071,7 +1088,8 @@ float4 PSMain(PSIn i) : SV_Target {
     }
 
     void runCpuPresenter() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        // 异步提交线程只需比普通线程早一点被调度；HIGHEST 会让它在每次 ULW 回来时压住同进程 WebView 输入线程。
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         // 分层窗必须由实际调用 UpdateLayeredWindow 的线程创建；跨线程提交在 resize 等同步消息上会与渲染线程互等。
         // 不能给跨线程窗口设 owner，也不能做桌面级 TOPMOST：前者会 attached input queue，关窗/激活时与 Bplayer 主线程互等；
         // 后者在其他应用前置时仍悬在最上层。这里建普通非激活工具窗，由 placeCpuLayerAboveHost 在每次呈现/看守时
@@ -1177,6 +1195,8 @@ float4 PSMain(PSIn i) : SV_Target {
             if (!cpuWindowOk_) { lk.unlock(); error = "CreateWindowEx(CPU 分层窗)失败"; return false; }
         }
         layouts_.reserve(kTextCacheCapacity + 1);
+        cpuDirty_[0].reserve(192);
+        cpuDirty_[1].reserve(192);
         trace("cpu init ok hwnd=%p layer=%p", hwnd_, layerHwnd_);
         graphicsReady_ = true;
         targetW_ = targetH_ = 0;
@@ -1280,6 +1300,8 @@ float4 PSMain(PSIn i) : SV_Target {
         cleanupSlot(memDcB_, cpuDibB_, oldBmpB_);
         cpuBits_ = nullptr;
         cpuBitsB_ = nullptr;
+        cpuDirty_[0].clear();
+        cpuDirty_[1].clear();
         if (screenDc_) { ReleaseDC(nullptr, screenDc_); screenDc_ = nullptr; }
         resetFrameWait();
         if (d3dCtx_) {
@@ -1491,6 +1513,8 @@ float4 PSMain(PSIn i) : SV_Target {
             std::memset(out, 0, static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(uint32_t));
         }
         if (!allOk) return false;
+        cpuDirty_[0].clear();
+        cpuDirty_[1].clear();
         targetW_ = width;
         targetH_ = height;
         surfaceClear_ = false;
@@ -1655,7 +1679,21 @@ float4 PSMain(PSIn i) : SV_Target {
         uint32_t* const frameBits = slot == 0 ? cpuBits_ : cpuBitsB_;
         HDC const frameDc = slot == 0 ? memDc_ : memDcB_;
         const double paintStart = qpcSeconds();
-        std::memset(frameBits, 0, static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(uint32_t));
+        // 只擦这块 DIB 上一次画过的 sprite 矩形，不能整屏 memset：4K 窗口每帧清 33 MB、165 Hz 就是 5.5 GB/s
+        // 的纯写带宽，和 WebView/输入线程抢内存控制器。两块 DIB 奇偶交替，各自的脏矩形也只属于自己。
+        std::vector<RECT>& dirty = cpuDirty_[slot];
+        for (const RECT& rc : dirty) {
+            const int x0 = std::max(0, static_cast<int>(rc.left));
+            const int y0 = std::max(0, static_cast<int>(rc.top));
+            const int x1 = std::min(width, static_cast<int>(rc.right));
+            const int y1 = std::min(height, static_cast<int>(rc.bottom));
+            const size_t bytes = static_cast<size_t>(std::max(0, x1 - x0)) * sizeof(uint32_t);
+            if (bytes == 0) continue;
+            for (int row = y0; row < y1; ++row) {
+                std::memset(frameBits + static_cast<size_t>(row) * static_cast<size_t>(width) + x0, 0, bytes);
+            }
+        }
+        dirty.clear();
         if (hasContent && snapshot) {
             const int opacity = std::max(0, std::min(255, static_cast<int>(std::lround(clampFloat(snapshot->style.opacity, 0.0f, 1.0f) * 255.0f))));
             for (const bplayer::PlannedComment* p : *active) {
@@ -1670,6 +1708,7 @@ float4 PSMain(PSIn i) : SV_Target {
                 const int copyW = std::min(static_cast<int>(text->bitmapW) - sx0, width - dx0);
                 const int copyH = std::min(static_cast<int>(text->bitmapH) - sy0, height - dy0);
                 if (copyW > 0 && copyH > 0 && text->pixelStride >= text->bitmapW * 4) {
+                    dirty.push_back(RECT{dx0, dy0, dx0 + copyW, dy0 + copyH});
                     for (int row = 0; row < copyH; ++row) {
                         uint32_t* dst = frameBits + static_cast<size_t>(dy0 + row) * static_cast<size_t>(width) + dx0;
                         const uint32_t* src = reinterpret_cast<const uint32_t*>(text->pixels.data() + static_cast<size_t>(sy0 + row) * text->pixelStride) + sx0;
@@ -1984,6 +2023,7 @@ float4 PSMain(PSIn i) : SV_Target {
     HBITMAP cpuDibB_ = nullptr;
     HGDIOBJ oldBmpB_ = nullptr;
     uint32_t* cpuBitsB_ = nullptr;
+    std::vector<RECT> cpuDirty_[2]; // 两块 CPU DIB 各自上一帧实际画过的 sprite 矩形，仅渲染线程读写
     HWND cpuOwnerRoot_ = nullptr;
     bool cpuReady_ = false;
     bool cpuWindowOk_ = false;
@@ -2153,8 +2193,9 @@ void Renderer::run(const std::shared_ptr<Shared>& shared) {
             snapshot = shared_->snapshot;
         }
         if (discontinuity) pendingDiscontinuity_ = true;
-        // 焦点离开但画面仍可见时也必须保持高优先级出帧；遮挡、暂停、空闲交还系统调度。
-        qos.update(active && playing && !occluded_);
+        // CPU 路径用温和 QoS，避免压住同进程控件条；旧 GPU 回退仍用原来的高优先级 + 合成器 boost 实验参数。
+        if (cpuMode_) qos.updateCpu(active && playing && !occluded_);
+        else qos.update(active && playing && !occluded_);
         qosMode_ = qos.mode;
         cpuBoosted_ = qos.cpuBoosted;
         if (!active) {

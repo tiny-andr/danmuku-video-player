@@ -107,6 +107,18 @@
   #player { width: 100%; height: 100%; background: transparent; }
   /* 手动「下一集」：列表只有一集 / 当前片不在列表里时置灰，点了也不动作。 */
   .art-control.art-control-next.is-disabled { opacity: .32; cursor: default; }
+  /* 控件条跑在 mpv 上方的透明 WebView2 里，每次合成都要和视频帧抢 DWM/GPU。Artplayer 用 `.art-controls` /
+     `.art-progress` 的 translateY 做 200ms 滑入滑出；不预先提升图层时，每次 hover 才临时建层并重栅格化整个底栏，
+     高刷/高分屏上显成点击发肉、收起出现都一顿一顿。`miniProgressBar` 下 `.art-bottom` 恒为 opacity:1，这里把它的
+     `transition:all` 去掉，只保留并常驻提升真正会动的两个底栏层（高度只有底栏，不是整块视频，也不碰弹幕层）。
+     不要给根节点或 .art-bottom 加 will-change：那是整块播放器大小的常驻合成层，反而更吃显存。 */
+  #player .art-video-player .art-bottom { transition: none; }
+  #player .art-video-player .art-bottom .art-controls,
+  #player .art-video-player .art-bottom .art-progress {
+    will-change: transform;
+    backface-visibility: hidden;
+    transition-duration: .16s;
+  }
   /* 整屏渐变底图独立成一层：body 背景没法挖洞，它直接盖在 mpv 宿主子窗口上。
      z-index:-1 让它落在所有内容之后；播放时由 syncMpvRect() 用 clip-path 在视频
      矩形处挖洞（见 §5 的 mpv 几何说明）。 */
