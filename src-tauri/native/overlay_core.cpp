@@ -170,7 +170,11 @@ constexpr uint32_t kMaxTextUnits = BPLAYER_OVERLAY_MAX_TEXT_UNITS;   // 512
 constexpr uint64_t kMaxTotalUnits = BPLAYER_OVERLAY_MAX_TOTAL_UNITS; // 8,000,000 UTF-16
 constexpr size_t kSampleRing = 64;
 constexpr size_t kTextCacheCapacity = 2048;
-constexpr uint32_t kSpritePadding = 4;
+// sprite 位图四周至少留的透明余量；加粗外描边时按实际半径在 bake 内取更大的 padding。
+constexpr uint32_t kMinSpritePadding = 4;
+// 斜45度投影：每轴位移随物理字号增长，最低 2px；dx=dy 才是严格的右下45度硬边投影。
+constexpr float kProjection45FontFactor = 0.08f;
+constexpr uint32_t kMinProjection45Offset = 2;
 constexpr size_t kTraceCapacity = 8192;
 constexpr double kLayoutDebounceSeconds = 0.180;
 constexpr double kIdlePollSeconds = 0.008;
@@ -190,6 +194,9 @@ struct Style {
     float marginBottom = 0.25f;
     uint32_t modesMask = 0x7;
     bool antiOverlap = true;
+    bool outlineEnabled = true;
+    float outlineStrength = 0.75f; // 物理倍率；0.75 是上限（界面显示100%，实际沿用旧版75%的效果）
+    bool projection45 = false;     // true 时只做斜45度硬投影，忽略 outlineEnabled/outlineStrength
 };
 
 struct SyncSample {
@@ -576,100 +583,6 @@ private:
     float formatSize_ = 0.0f;
 };
 
-// ---------------------------------------------------------------------------
-// 真字形轮廓：DirectWrite 给出来自字体的轮廓，再用 Direct2D 的 stroke 做唯一一圈外描边。
-// 不能拿四次整字填充冒充描边：灰度抗锯齿的整个字面叠四份会把黑边堆粗、糊住彩色笔画。
-// ---------------------------------------------------------------------------
-struct GlyphOutline {
-    ComPtr<ID2D1PathGeometry> geometry;
-    float originX = 0.0f;
-    float originY = 0.0f;
-};
-
-class OutlineCollector final : public IDWriteTextRenderer {
-public:
-    std::vector<GlyphOutline> runs;
-    ID2D1Factory1* factory = nullptr;
-    LONG refs = 1;
-
-    explicit OutlineCollector(ID2D1Factory1* f) : factory(f) {}
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWriteTextRenderer) ||
-            riid == __uuidof(IDWritePixelSnapping)) {
-            *ppv = static_cast<IDWriteTextRenderer*>(this);
-            AddRef();
-            return S_OK;
-        }
-        if (ppv) *ppv = nullptr;
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
-    ULONG STDMETHODCALLTYPE Release() override { return InterlockedDecrement(&refs); }
-
-    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* isDisabled) override {
-        if (!isDisabled) return E_INVALIDARG;
-        *isDisabled = FALSE;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* m) override {
-        if (!m) return E_INVALIDARG;
-        *m = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* ppd) override {
-        if (!ppd) return E_INVALIDARG;
-        *ppd = 1.0f;
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE DrawGlyphRun(
-        void*,
-        FLOAT baselineOriginX,
-        FLOAT baselineOriginY,
-        DWRITE_MEASURING_MODE,
-        const DWRITE_GLYPH_RUN* glyphRun,
-        const DWRITE_GLYPH_RUN_DESCRIPTION*,
-        IUnknown*) override {
-        if (!glyphRun || !glyphRun->fontFace || !factory) return S_OK;
-        if (glyphRun->glyphCount == 0) return S_OK;
-        ComPtr<ID2D1PathGeometry> path;
-        HRESULT hr = factory->CreatePathGeometry(&path);
-        if (FAILED(hr) || !path) return FAILED(hr) ? hr : E_FAIL;
-        ComPtr<ID2D1GeometrySink> sink;
-        hr = path->Open(&sink);
-        if (FAILED(hr) || !sink) return FAILED(hr) ? hr : E_FAIL;
-        sink->SetFillMode(D2D1_FILL_MODE_WINDING);
-        hr = glyphRun->fontFace->GetGlyphRunOutline(
-            glyphRun->fontEmSize,
-            glyphRun->glyphIndices,
-            glyphRun->glyphAdvances,
-            glyphRun->glyphOffsets,
-            glyphRun->glyphCount,
-            glyphRun->isSideways,
-            (glyphRun->bidiLevel & 1) ? TRUE : FALSE,
-            sink.Get());
-        if (FAILED(hr)) return hr;
-        hr = sink->Close();
-        if (FAILED(hr)) return hr;
-        GlyphOutline g;
-        g.geometry = std::move(path);
-        g.originX = baselineOriginX;
-        g.originY = baselineOriginY;
-        runs.push_back(std::move(g));
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override {
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) override {
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override {
-        return S_OK;
-    }
-};
-
 // 彩色轮廓精灵缓存键：同一个字面不同颜色要生成不同预乘位图，不能共用 fillBrush 的颜色以外观冒充缓存命中。
 struct SpriteKey {
     std::wstring text;
@@ -691,6 +604,7 @@ struct BakedSprite {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t stride = 0;
+    uint32_t padding = 0; // 文字原点相对位图左上角的物理像素余量，含外描边扩展
     float textWidth = 0.0f;
     float textHeight = 0.0f;
     std::vector<uint8_t> pixels;
@@ -714,10 +628,10 @@ public:
         return true;
     }
 
-    bool request(uint64_t id, const SpriteKey& key, float fontSize, float outlineWidth) {
+    bool request(uint64_t id, const SpriteKey& key, float fontSize, float outlineWidth, bool projection45) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!thread_.joinable() || stopping_) return false;
-        jobs_.push_back(Job{id, key, fontSize, outlineWidth});
+        jobs_.push_back(Job{id, key, fontSize, outlineWidth, projection45});
         cv_.notify_one();
         return true;
     }
@@ -744,7 +658,8 @@ private:
         uint64_t id = 0;
         SpriteKey key;
         float fontSize = 25.0f;
-        float outlineWidth = 1.625f;
+        float outlineWidth = 2.5f;
+        bool projection45 = false;
     };
 
     void run() {
@@ -753,7 +668,6 @@ private:
         ComPtr<ID2D1Factory1> factory;
         ComPtr<IWICImagingFactory> wic;
         ComPtr<IDWriteFactory> dwrite;
-        ComPtr<ID2D1StrokeStyle> strokeStyle;
         ComPtr<IDWriteTextFormat> format;
         float formatSize = -1.0f;
         DWRITE_FACTORY_TYPE dwType = DWRITE_FACTORY_TYPE_SHARED;
@@ -763,12 +677,6 @@ private:
                                               IID_PPV_ARGS(&wic))) || !wic)) ready = false;
         if (ready && (FAILED(DWriteCreateFactory(dwType, __uuidof(IDWriteFactory),
                                                  reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))) || !dwrite)) ready = false;
-        if (ready) {
-            D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
-                D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
-            if (FAILED(factory->CreateStrokeStyle(ssp, nullptr, 0, &strokeStyle))) ready = false;
-        }
         for (;;) {
             Job job;
             {
@@ -781,14 +689,13 @@ private:
             BakedSprite out;
             out.requestId = job.id;
             out.key = job.key;
-            if (ready) bake(job, out, factory.Get(), wic.Get(), dwrite.Get(), strokeStyle.Get(), format, formatSize);
+            if (ready) bake(job, out, factory.Get(), wic.Get(), dwrite.Get(), format, formatSize);
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 done_.push_back(std::move(out));
             }
         }
         format.Reset();
-        strokeStyle.Reset();
         dwrite.Reset();
         wic.Reset();
         factory.Reset();
@@ -796,8 +703,7 @@ private:
     }
 
     void bake(const Job& job, BakedSprite& out, ID2D1Factory1* factory, IWICImagingFactory* wic,
-                     IDWriteFactory* dwrite, ID2D1StrokeStyle* strokeStyle,
-                     ComPtr<IDWriteTextFormat>& format, float& formatSize) {
+                     IDWriteFactory* dwrite, ComPtr<IDWriteTextFormat>& format, float& formatSize) {
         if (std::fabs(job.fontSize - formatSize) >= 0.01f) {
             format.Reset();
             HRESULT fr = dwrite->CreateTextFormat(family_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
@@ -817,11 +723,17 @@ private:
         hr = layout->GetMetrics(&tm);
         if (FAILED(hr) || !std::isfinite(tm.width) || !std::isfinite(tm.height) ||
             !(tm.width > 0.0f) || !(tm.height > 0.0f) || tm.width > 16384.0f || tm.height > 1024.0f) return;
-        OutlineCollector collector(factory);
-        hr = layout->Draw(nullptr, &collector, 0.0f, 0.0f);
-        if (FAILED(hr)) return;
-        const uint32_t w = static_cast<uint32_t>(std::ceil(tm.width)) + 2 * kSpritePadding;
-        const uint32_t h = static_cast<uint32_t>(std::ceil(tm.height)) + 2 * kSpritePadding;
+        // 外描边按膨胀半径、斜投影按右下位移各自留够透明余量；两种装饰互斥，不叠加。
+        // 投影位移 dx=dy=round(物理字号×0.08)，最低2px：25px 为向右下(2,2)px的45度硬投影，无模糊。
+        const uint32_t projectionOffset = job.projection45
+            ? std::max(kMinProjection45Offset, static_cast<uint32_t>(std::lround(job.fontSize * kProjection45FontFactor)))
+            : 0u;
+        const float radius = job.projection45 ? 0.0f : std::max(0.0f, std::min(job.outlineWidth, 24.0f));
+        const uint32_t pad = job.projection45
+            ? std::max(kMinSpritePadding, projectionOffset + 1u)
+            : std::max(kMinSpritePadding, static_cast<uint32_t>(std::ceil(radius)) + 1u);
+        const uint32_t w = static_cast<uint32_t>(std::ceil(tm.width)) + 2 * pad;
+        const uint32_t h = static_cast<uint32_t>(std::ceil(tm.height)) + 2 * pad;
         ComPtr<IWICBitmap> surface;
         hr = wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &surface);
         if (FAILED(hr) || !surface) return;
@@ -834,16 +746,14 @@ private:
         rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         ComPtr<ID2D1SolidColorBrush> ink;
-        hr = rt->CreateSolidColorBrush(D2D1::ColorF(((job.key.color >> 16) & 0xFF) / 255.0f,
-                                                    ((job.key.color >> 8) & 0xFF) / 255.0f,
-                                                    (job.key.color & 0xFF) / 255.0f, 1.0f), &ink);
+        // 只让 DirectWrite 产出一张干净的抗锯齿覆盖率蒙版（白墨透明底），颜色稍后统一按请求着色。
+        // 不能直接用彩色墨反推覆盖率：暗色的最大通道很小，量化噪声大；白墨的 rawMax 就是覆盖率。
+        hr = rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &ink);
         if (FAILED(hr) || !ink) return;
         rt->BeginDraw();
         rt->SetTransform(D2D1::Matrix3x2F::Identity());
         rt->Clear(D2D1::ColorF(0, 0, 0, 0));
-        // 用 DirectWrite 的正常文本灰度抗锯齿生成实心字形；几何轮廓填充在 25px 细中文字体上只剩低覆盖率的细线。
-        // 黑边稍后只由填充覆盖率的膨胀生成，位于字形外缘，不再覆盖填充。
-        rt->DrawTextLayout(D2D1::Point2F(static_cast<float>(kSpritePadding), static_cast<float>(kSpritePadding)),
+        rt->DrawTextLayout(D2D1::Point2F(static_cast<float>(pad), static_cast<float>(pad)),
                            layout.Get(), ink.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
         hr = rt->EndDraw();
         if (FAILED(hr)) return;
@@ -856,52 +766,83 @@ private:
         if (SUCCEEDED(hr) && lock) hr = lock->GetStride(&stride);
         if (SUCCEEDED(hr)) hr = lock->GetDataPointer(&bytes, &data);
         if (FAILED(hr) || !data || stride != w * 4 || bytes < stride * h) return;
-        // 从彩色填充覆盖率膨胀出外描边（3×3、约1px），再按“黑色轮廓在下、彩色填充在上”合成。
-        // 这样细中文字符的笔画内部保持原色实心，黑边只出现在外缘；不能再用居中描边压住填充。
-        const unsigned baseMax = std::max({(job.key.color >> 16) & 0xFFu, (job.key.color >> 8) & 0xFFu, job.key.color & 0xFFu});
-        std::vector<uint8_t> coverage(static_cast<size_t>(w) * h, 0);
+        const size_t cells = static_cast<size_t>(w) * h;
+        std::vector<uint8_t> coverage(cells, 0);
         for (uint32_t y = 0; y < h; ++y) {
             for (uint32_t x = 0; x < w; ++x) {
                 const size_t idx = static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4;
-                // WIC/D2D 的几何填充把覆盖率写进了 RGB（颜色×覆盖率），Alpha 并不是可靠的预乘覆盖率。
-                // 用最大颜色分量反推边覆盖率，再重新生成 (颜色×覆盖率, 覆盖率) 的合法 PBGRA。
-                if (baseMax > 0) {
-                    const unsigned rawMax = std::max({static_cast<unsigned>(data[idx]), static_cast<unsigned>(data[idx + 1]), static_cast<unsigned>(data[idx + 2])});
-                    coverage[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(std::min(255u, (rawMax * 255u + baseMax / 2u) / baseMax));
-                } else {
-                    coverage[static_cast<size_t>(y) * w + x] = data[idx + 3];
+                coverage[static_cast<size_t>(y) * w + x] = std::max({data[idx], data[idx + 1], data[idx + 2]});
+            }
+        }
+        // 黑色底层有两种互斥形态：
+        //   描边：字形覆盖率在半径 radius 的圆盘内做形态学膨胀（灰度 max 保边，不引入高斯模糊）；
+        //   斜45度投影：把同字形覆盖率整体向右下平移(offset,offset)px作为纯黑硬投影，不模糊、不外扩轮廓。
+        // 二者都只生成填在彩色字形下方的黑色覆盖 S，彩色填充 F 原样保留、不被蚕食。
+        std::vector<uint8_t> silhouette;
+        if (job.projection45) {
+            silhouette.assign(cells, 0);
+            const int offset = static_cast<int>(projectionOffset);
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const int sx = static_cast<int>(x) - offset;
+                    const int sy = static_cast<int>(y) - offset;
+                    if (sx < 0 || sy < 0 || sx >= static_cast<int>(w) || sy >= static_cast<int>(h)) continue;
+                    silhouette[static_cast<size_t>(y) * w + x] = coverage[static_cast<size_t>(sy) * w + sx];
+                }
+            }
+        } else if (radius > 0.0f) {
+            const int reach = static_cast<int>(std::ceil(radius));
+            const float radiusSq = radius * radius + 0.001f;
+            std::vector<std::pair<int, int>> disk;
+            disk.reserve(static_cast<size_t>((2 * reach + 1) * (2 * reach + 1)));
+            for (int dy = -reach; dy <= reach; ++dy) {
+                for (int dx = -reach; dx <= reach; ++dx) {
+                    if (static_cast<float>(dx * dx + dy * dy) <= radiusSq) disk.emplace_back(dx, dy);
+                }
+            }
+            silhouette.assign(cells, 0);
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    unsigned expanded = 0;
+                    for (const auto& d : disk) {
+                        const int nx = static_cast<int>(x) + d.first;
+                        const int ny = static_cast<int>(y) + d.second;
+                        if (nx < 0 || ny < 0 || nx >= static_cast<int>(w) || ny >= static_cast<int>(h)) continue;
+                        expanded = std::max(expanded, static_cast<unsigned>(coverage[static_cast<size_t>(ny) * w + nx]));
+                    }
+                    silhouette[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(expanded);
                 }
             }
         }
+        // 正确合成“不透明黑色底层在下、彩色字形在上”：输出是预乘 PBGRA。
+        //   RGB   = 字形颜色 × 填充覆盖率 F（黑墨贡献 0）
+        //   Alpha = F + S×(1−F)，S 是外扩剪影或平移后的投影覆盖率
+        // 不能把 RGB 按 F 着色却把 Alpha 只写成 F：白字边缘在亮底上会透成灰色虚线；也不能把 RGB 直接
+        // 写成满色再配 S：半透明内缘会被错误提亮成彩色光晕。全满的字形内部仍是原色、Alpha=255。
+        // 关闭描边时没有黑色底层，Alpha 必须就是 F；仍套 S=F 的叠加公式会凭空加厚抗锯齿边缘。
+        const unsigned cb = job.key.color & 0xFFu;
+        const unsigned cg = (job.key.color >> 8) & 0xFFu;
+        const unsigned cr = (job.key.color >> 16) & 0xFFu;
         std::vector<uint8_t> shaded(static_cast<size_t>(stride) * h, 0);
-        for (uint32_t y = 0; y < h; ++y) {
-            for (uint32_t x = 0; x < w; ++x) {
-                const unsigned a = coverage[static_cast<size_t>(y) * w + x];
-                if (!a) continue;
-                const size_t idx = static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4;
-                unsigned outlineA = 0;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    const int ny = static_cast<int>(y) + dy;
-                    if (ny < 0 || ny >= static_cast<int>(h)) continue;
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int nx = static_cast<int>(x) + dx;
-                        if (nx < 0 || nx >= static_cast<int>(w)) continue;
-                        outlineA = std::max(outlineA, static_cast<unsigned>(coverage[static_cast<size_t>(ny) * w + nx]));
-                    }
-                }
-                if (!outlineA) continue;
-                if (a) {
-                    shaded[idx] = data[idx];
-                    shaded[idx + 1] = data[idx + 1];
-                    shaded[idx + 2] = data[idx + 2];
-                }
-                shaded[idx + 3] = static_cast<uint8_t>(std::min(255u, a + ((outlineA * (255u - a) + 127u) / 255u)));
+        for (size_t i = 0; i < cells; ++i) {
+            const unsigned f = coverage[i];
+            const unsigned s = silhouette.empty() ? 0u : silhouette[i];
+            if (!s && !f) continue;
+            const size_t idx = i * 4;
+            if (f) {
+                shaded[idx] = static_cast<uint8_t>((cb * f + 127u) / 255u);
+                shaded[idx + 1] = static_cast<uint8_t>((cg * f + 127u) / 255u);
+                shaded[idx + 2] = static_cast<uint8_t>((cr * f + 127u) / 255u);
             }
+            shaded[idx + 3] = s
+                ? static_cast<uint8_t>(std::min(255u, f + ((s * (255u - f) + 127u) / 255u)))
+                : static_cast<uint8_t>(f);
         }
         out.pixels = std::move(shaded);
         out.width = w;
         out.height = h;
         out.stride = stride;
+        out.padding = pad;
         out.textWidth = tm.width;
         out.textHeight = tm.height;
         out.ok = true;
@@ -960,6 +901,7 @@ private:
         float width = 0.0f;
         float height = 0.0f;
         float outlineWidth = 1.0f;
+        uint32_t padding = 0;
         uint32_t bitmapW = 0;
         uint32_t bitmapH = 0;
         uint64_t lastUse = 0;
@@ -1164,7 +1106,7 @@ float4 PSMain(PSIn i) : SV_Target {
         if (FAILED(hr) || !dwrite_) { error = "DWriteCreateFactory(CPU) 失败"; return false; }
         if (!chooseFont()) { error = "找不到可用中文字体(CPU)"; return false; }
         try {
-            if (!baker_.start(fontFamily_) || !ensureTextFormat(25.0f)) { error = "创建精灵编组(CPU)失败"; return false; }
+            if (!baker_.start(fontFamily_) || !ensureTextStyle(25.0f, true, 0.75f, false)) { error = "创建精灵编组(CPU)失败"; return false; }
         } catch (...) { error = "启动精灵编组线程(CPU)失败"; return false; }
         static const ATOM cls = [] {
             WNDCLASSEXW wc{};
@@ -1259,7 +1201,7 @@ float4 PSMain(PSIn i) : SV_Target {
             return false;
         }
         try {
-            if (!baker_.start(fontFamily_) || !ensureTextFormat(25.0f)) {
+            if (!baker_.start(fontFamily_) || !ensureTextStyle(25.0f, true, 0.75f, false)) {
                 error = "创建 DirectWrite 文本格式/精灵缓存失败";
                 lastInitErrorHr_ = E_FAIL;
                 releaseGraphics();
@@ -1364,23 +1306,35 @@ float4 PSMain(PSIn i) : SV_Target {
         return false;
     }
 
-    bool ensureTextFormat(float fontSize) {
+    // 字形格式和描边参数一起决定 sprite 像素；任一项变化都要让旧位图/在途编组失效。
+    bool ensureTextStyle(float fontSize, bool outlineEnabled, float outlineStrength, bool projection45) {
         fontSize = clampFloat(fontSize, 8.0f, 160.0f);
-        if (textFormat_ && std::fabs(fontSize - textFontSize_) < 0.01f) return true;
-        ComPtr<IDWriteTextFormat> fmt;
-        HRESULT hr = dwrite_->CreateTextFormat(fontFamily_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                               fontSize, L"zh-cn", &fmt);
-        if (FAILED(hr) || !fmt) {
-            trace("CreateTextFormat failed %s", hexHr(hr).c_str());
-            return false;
+        outlineStrength = clampFloat(outlineStrength, 0.375f, 0.75f);
+        const bool sameFormat = textFormat_ && std::fabs(fontSize - textFontSize_) < 0.01f;
+        const bool sameOutline = outlineEnabled == textOutlineEnabled_ && projection45 == textProjection45_ &&
+                                 std::fabs(outlineStrength - textOutlineStrength_) < 0.001f;
+        if (sameFormat && sameOutline) return true;
+        if (!sameFormat) {
+            ComPtr<IDWriteTextFormat> fmt;
+            HRESULT hr = dwrite_->CreateTextFormat(fontFamily_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                                   DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                   fontSize, L"zh-cn", &fmt);
+            if (FAILED(hr) || !fmt) {
+                trace("CreateTextFormat failed %s", hexHr(hr).c_str());
+                return false;
+            }
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            textFormat_ = fmt;
+            textFontSize_ = fontSize;
         }
-        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        textFormat_ = fmt;
-        textFontSize_ = fontSize;
-        layouts_.clear(); // 字号/设备改变后旧布局不能复用。
+        textOutlineEnabled_ = outlineEnabled;
+        textOutlineStrength_ = outlineStrength;
+        textProjection45_ = projection45;
+        // 不能只清当前在屏字形：换描边后 getSprite 会创建同 key 的新 Pending 项；
+        // pump 用 requestId 丢弃旧结果。未清掉的 Ready 条目还会继续画旧半径的位图。
+        layouts_.clear();
         return true;
     }
 
@@ -1404,8 +1358,14 @@ float4 PSMain(PSIn i) : SV_Target {
         TextCacheEntry& entry = inserted.first->second;
         entry.lastUse = layoutTick_;
         entry.requestId = ++spriteRequestSeq_;
-        entry.outlineWidth = std::max(1.0f, textFontSize_ * 0.065f);
-        if (!baker_.request(entry.requestId, key, textFontSize_, entry.outlineWidth)) {
+        // 外描边向外膨胀半径（物理像素）：基准 max(2, 物理字号×0.10)，25px 基准为 2.5px，并随 DPR/字号放大。
+        // 界面显示 50%..100%，但传给原生的是物理倍率0.375..0.75；界面100%对应这里的0.75，即旧版最大描边（25px@DPR1有效1.875px）。
+        // 强度只缩放半径；旧的固定彩色笔画 3×3 近似已淘汰。关闭传 0，让 bake 完全不生成外环。
+        const float baseOutline = std::max(2.0f, textFontSize_ * 0.10f);
+        entry.outlineWidth = (!textProjection45_ && textOutlineEnabled_)
+            ? std::min(24.0f, baseOutline * textOutlineStrength_)
+            : 0.0f;
+        if (!baker_.request(entry.requestId, key, textFontSize_, entry.outlineWidth, textProjection45_)) {
             entry.state = SpriteState::Failed;
             ++layoutFailures_;
         }
@@ -1450,6 +1410,7 @@ float4 PSMain(PSIn i) : SV_Target {
             entry.texture = texture;
             entry.width = r.textWidth;
             entry.height = r.textHeight;
+            entry.padding = r.padding;
             entry.bitmapW = r.width;
             entry.bitmapH = r.height;
             entry.state = SpriteState::Ready;
@@ -1476,12 +1437,21 @@ float4 PSMain(PSIn i) : SV_Target {
             entry.pixelStride = r.stride;
             entry.width = r.textWidth;
             entry.height = r.textHeight;
+            entry.padding = r.padding;
             entry.bitmapW = r.width;
             entry.bitmapH = r.height;
             entry.state = SpriteState::Ready;
             ++uploaded;
         }
         return uploaded;
+    }
+
+    // 暂停时也能判断“这一帧是否有字形还在后台编组”。只在离屏/暂停重绘路径调用，不在 165Hz 热路径扫描。
+    bool hasPendingSprites() const {
+        for (const auto& item : layouts_) {
+            if (item.second.state == SpriteState::Pending) return true;
+        }
+        return false;
     }
 
     bool ensureCpuTarget(int width, int height) {
@@ -1701,8 +1671,8 @@ float4 PSMain(PSIn i) : SV_Target {
                 const TextCacheEntry* text = getSprite(p->text, p->color);
                 if (!text || text->state != SpriteState::Ready || text->pixels.empty()) continue;
                 const float x = p->xAt(mediaSeconds);
-                const int ix = static_cast<int>(std::lround(x - static_cast<float>(kSpritePadding)));
-                const int iy = static_cast<int>(std::lround(p->centerYPx - text->height * 0.5f - static_cast<float>(kSpritePadding)));
+                const int ix = static_cast<int>(std::lround(x - static_cast<float>(text->padding)));
+                const int iy = static_cast<int>(std::lround(p->centerYPx - text->height * 0.5f - static_cast<float>(text->padding)));
                 const int sx0 = std::max(0, -ix), sy0 = std::max(0, -iy);
                 const int dx0 = std::max(0, ix), dy0 = std::max(0, iy);
                 const int copyW = std::min(static_cast<int>(text->bitmapW) - sx0, width - dx0);
@@ -1834,8 +1804,8 @@ float4 PSMain(PSIn i) : SV_Target {
                 const float x = p->xAt(mediaSeconds);
                 const float y = p->centerYPx - text->height * 0.5f;
                 // 以物理像素边界构造屏幕四边形，uv 线性采样承担亚像素平移；彩色轮廓已烘焙在预乘纹理中。
-                const float left = x - static_cast<float>(kSpritePadding);
-                const float top = y - static_cast<float>(kSpritePadding);
+                const float left = x - static_cast<float>(text->padding);
+                const float top = y - static_cast<float>(text->padding);
                 const float right = left + static_cast<float>(text->bitmapW);
                 const float bottom = top + static_cast<float>(text->bitmapH);
                 const float l = left * scaleX - 1.0f, rr = right * scaleX - 1.0f;
@@ -2073,6 +2043,9 @@ float4 PSMain(PSIn i) : SV_Target {
     ComPtr<ID2D1StrokeStyle> strokeStyle_;
     std::wstring fontFamily_;
     float textFontSize_ = 0.0f;
+    bool textOutlineEnabled_ = true;
+    float textOutlineStrength_ = 0.75f;
+    bool textProjection45_ = false;
     int targetW_ = 0;
     int targetH_ = 0;
     bool graphicsReady_ = false;
@@ -2247,7 +2220,8 @@ void Renderer::run(const std::shared_ptr<Shared>& shared) {
                 const double media = clock.read(now);
                 bool hasDrawable = snapshot && snapshot->timeline &&
                                    snapshot->style.opacity > 0.001f;
-                if (hasDrawable && ensureTextFormat(snapshot->style.fontSize)) {
+                if (hasDrawable && ensureTextStyle(snapshot->style.fontSize, snapshot->style.outlineEnabled,
+                                                   snapshot->style.outlineStrength, snapshot->style.projection45)) {
                     snapshot->timeline->active(media, scratch);
                     hasDrawable = !scratch.empty();
                 } else {
@@ -2267,7 +2241,15 @@ void Renderer::run(const std::shared_ptr<Shared>& shared) {
                 surfaceClear_ = !hasDrawable;
                 lastAppliedSnapshot = snapshot;
             }
-            waitForChange(snapshot, -1);
+            // 用户可在暂停时开/关描边、拖强度或改字号：ensureTextStyle 会清旧 sprite，当前帧只能画已就绪的。
+            // 编组是异步的；若此时无限期等待输入，首批结果要等恢复播放才会上屏，画面会一直空白/缺字。
+            // 仅在有 Pending 字形时短轮询，直到所有结果落成 Ready/Failed；没有待烘焙项仍无限期等待，不做空转。
+            if (hasPendingSprites()) {
+                pausedNeedsDraw = true;
+                waitForChange(snapshot, 4);
+            } else {
+                waitForChange(snapshot, -1);
+            }
             continue;
         }
 
@@ -2348,7 +2330,8 @@ void Renderer::run(const std::shared_ptr<Shared>& shared) {
             else latchFatal(hr == S_OK ? E_FAIL : hr);
             continue;
         }
-        if (!ensureTextFormat(snapshot->style.fontSize)) {
+        if (!ensureTextStyle(snapshot->style.fontSize, snapshot->style.outlineEnabled,
+                             snapshot->style.outlineStrength, snapshot->style.projection45)) {
             waitForChange(snapshot, 10);
             continue;
         }
@@ -2540,7 +2523,10 @@ void bplayer_overlay_set_style(
     float margin_top,
     float margin_bottom,
     uint32_t modes_mask,
-    int anti_overlap) {
+    int anti_overlap,
+    int outline_enabled,
+    float outline_strength,
+    int projection45) {
     auto* overlay = static_cast<Overlay*>(handle);
     if (!overlay) return;
     auto style = std::make_shared<Style>();
@@ -2554,6 +2540,9 @@ void bplayer_overlay_set_style(
     }
     style->modesMask = modes_mask & 0x7u;
     style->antiOverlap = anti_overlap != 0;
+    style->projection45 = projection45 != 0;
+    style->outlineEnabled = outline_enabled != 0 && !style->projection45; // 硬互斥：投影开启时等同未勾选描边
+    style->outlineStrength = std::isfinite(outline_strength) ? clampFloat(outline_strength, 0.375f, 0.75f) : 0.75f;
     {
         std::lock_guard<std::mutex> lk(overlay->shared->mu);
         Shared& s = *overlay->shared;

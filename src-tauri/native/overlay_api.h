@@ -62,7 +62,10 @@ __declspec(dllexport) void bplayer_overlay_set_style(
     float margin_top,
     float margin_bottom,
     uint32_t modes_mask,
-    int anti_overlap);
+    int anti_overlap,
+    int outline_enabled,
+    float outline_strength, // 物理倍率 0.375..0.75，0.75 为允许的最大强度（默认，对应界面100%）；关闭时忽略强度
+    int projection45);      // 斜45度硬投影（右下），与 outline_enabled 互斥；为 1 时轮廓半径按 0 处理
 __declspec(dllexport) void bplayer_overlay_resize(void* handle, int width, int height);
 // time 为媒体秒；sync 进入时抓单调到达时间，不直接覆盖渲染锚点。active=false 清样本会话。
 __declspec(dllexport) void bplayer_overlay_sync(

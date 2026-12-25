@@ -40,6 +40,13 @@ pub struct NativeStyle {
     pub modes: Vec<u32>,
     #[serde(default = "default_true")]
     pub anti_overlap: bool,
+    #[serde(default = "default_true")]
+    pub outline_enabled: bool,
+    #[serde(default = "default_outline_strength")]
+    pub outline_strength: f32,
+    /// 斜45度硬投影；与描边互斥，开启时 C++ 忽略 outline_enabled/outline_strength。
+    #[serde(default)]
+    pub projection45: bool,
 }
 
 fn default_font_size() -> f32 { 25.0 }
@@ -50,6 +57,10 @@ fn default_margin_top() -> f32 { 0.01 }
 fn default_margin_bottom() -> f32 { 0.25 }
 fn default_modes() -> Vec<u32> { vec![0, 1, 2] }
 fn default_true() -> bool { true }
+fn default_outline_strength() -> f32 { 0.75 }
+fn normalize_outline_strength(value: f32) -> f32 {
+    if value.is_finite() { value.clamp(0.375, 0.75) } else { 0.75 }
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,6 +150,9 @@ extern "C" {
         margin_bottom: f32,
         modes_mask: u32,
         anti_overlap: c_int,
+        outline_enabled: c_int,
+        outline_strength: f32,
+        projection45: c_int,
     );
     fn bplayer_overlay_resize(handle: *mut c_void, width: c_int, height: c_int);
     fn bplayer_overlay_sync(
@@ -214,6 +228,9 @@ impl Overlay {
                 style.margin_bottom,
                 mask,
                 if style.anti_overlap { 1 } else { 0 },
+                if style.outline_enabled { 1 } else { 0 },
+                normalize_outline_strength(style.outline_strength),
+                if style.projection45 { 1 } else { 0 },
             );
         }
     }
@@ -493,6 +510,26 @@ mod tests {
         assert_eq!(style_mask(&[0, 9, 2, 2]), 0x5);
         assert_eq!(style_mask(&[]), 0);
         assert_eq!(style_mask(&[3, 99]), 0);
+    }
+
+    #[test]
+    fn outline_style_defaults_on_and_clamps_strength() {
+        // 原生收到的是物理倍率：界面50%..100%经前端乘0.75后为0.375..0.75，默认/上限0.75（即界面100%）。
+        let legacy: NativeStyle = serde_json::from_str("{}").unwrap();
+        assert!(legacy.outline_enabled);
+        assert_eq!(legacy.outline_strength, 0.75);
+        let custom: NativeStyle = serde_json::from_str(
+            r#"{"outlineEnabled":false,"outlineStrength":0.45,"projection45":true}"#,
+        ).unwrap();
+        assert!(!legacy.projection45);
+        assert!(!custom.outline_enabled);
+        assert!(custom.projection45);
+        assert_eq!(normalize_outline_strength(custom.outline_strength), 0.45);
+        assert_eq!(normalize_outline_strength(-2.0), 0.375);
+        assert_eq!(normalize_outline_strength(0.5), 0.5);
+        assert_eq!(normalize_outline_strength(0.8), 0.75);
+        assert_eq!(normalize_outline_strength(99.0), 0.75);
+        assert_eq!(normalize_outline_strength(f32::NAN), 0.75);
     }
 
     #[test]

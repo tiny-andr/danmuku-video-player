@@ -73,6 +73,9 @@ function styleFor(option, rate = 1, height = 720, dpr = 1) {
   assert.equal(s.marginBottom, 0.75);
   assert.deepEqual(s.modes, [0, 2, 1]);
   assert.equal(s.antiOverlap, false);
+  assert.equal(s.outlineEnabled, true, '未提供时默认开启校准描边');
+  assert.equal(s.outlineStrength, 0.75, '界面默认/最大100%换算成原生物理倍率为0.75（旧版75%的实际效果）');
+  assert.equal(s.projection45, false, '默认使用外描边而不是斜45度投影');
 
   const s2 = styleFor({ fontSize: '4%', opacity: 0.5, speed: 20, synchronousPlayback: false, margin: ['5%', 180] });
   assert.equal(s2.fontSize, 29);
@@ -82,6 +85,26 @@ function styleFor(option, rate = 1, height = 720, dpr = 1) {
   assert.equal(s2.marginBottom, 0.25);
   assert.equal(s2.antiOverlap, true, '未提供时默认防重叠');
   assert.deepEqual(s2.modes, [0, 1, 2]);
+  assert.equal(s2.outlineEnabled, true);
+  assert.equal(s2.outlineStrength, 0.75);
+  assert.equal(s2.projection45, false);
+
+  const weak = styleFor({ fontSize: 25, outline: false, outlineStrength: 0.1 });
+  assert.equal(weak.outlineEnabled, false, '关闭描边要显式下发 false');
+  assert.equal(weak.outlineStrength, 0.375, '界面下限50% × 物理上限比例0.75 = 0.375');
+  const strong = styleFor({ fontSize: 25, outline: true, outlineStrength: '0.8' });
+  assert.equal(strong.outlineEnabled, true);
+  assert.ok(Math.abs(strong.outlineStrength - 0.6) < 1e-9, '界面80%的实际倍率是0.6');
+  assert.equal(styleFor({ fontSize: 25, outlineStrength: 1 }).outlineStrength, 0.75, '界面100%最多只施加0.75物理倍率');
+  assert.equal(styleFor({ fontSize: 25, outlineStrength: 9 }).outlineStrength, 0.75, '超过100%的界面值回落到上限，实际仍为0.75');
+  assert.equal(styleFor({ fontSize: 25, outlineStrength: 'oops' }).outlineStrength, 0.75, '非法强度回落界面100%，实际0.75');
+  assert.equal(styleFor({ fontSize: 25, outlineStrength: null }).outlineStrength, 0.75);
+
+  // 投影开启时等同于未勾选描边：outlineEnabled=false，强度即使保留也不参与绘制。
+  const proj = styleFor({ fontSize: 25, outline: true, outlineStrength: 1, projection45: true });
+  assert.equal(proj.projection45, true, '投影标记要下发原生');
+  assert.equal(proj.outlineEnabled, false, '投影与描边互斥，开启投影强制关闭描边');
+  assert.equal(proj.outlineStrength, 0.75, '强度仅随样式保留，原生投影分支忽略它');
 
   const s3 = styleFor({ fontSize: 5, opacity: 'oops', margin: [1, 1] });
   assert.equal(s3.fontSize, 12, '字号下限与插件一致');
@@ -126,6 +149,69 @@ function styleFor(option, rate = 1, height = 720, dpr = 1) {
   assert.equal(calls.length, 2, 'DPR 变化后必须重新下发字号');
   assert.equal(calls[0][0], 'mpv_native_style');
   assert.equal(calls[1][1].style.fontSize, 37.5);
+
+  // 描边只改样式，不重发弹幕队列；styleKey 含新字段，开关/强度变化都要实时下发。
+  plugin.option.outline = false;
+  sendStyle(plugin);
+  assert.equal(calls.length, 3);
+  assert.deepEqual([calls[2][1].style.outlineEnabled, calls[2][1].style.outlineStrength], [false, 0.75]);
+  sendStyle(plugin);
+  assert.equal(calls.length, 3, '描边未变时不重复下发');
+  plugin.option.outline = true;
+  plugin.option.outlineStrength = 0.8;
+  sendStyle(plugin);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3][1].style.outlineEnabled, true);
+  assert.ok(Math.abs(calls[3][1].style.outlineStrength - 0.6) < 1e-9, '界面80%下发原生实际倍率0.6');
+
+  // 切到斜45度投影：样式变更立即下发，outlineEnabled=false 让原生走纯投影分支。
+  plugin.option.outline = false;
+  plugin.option.projection45 = true;
+  sendStyle(plugin);
+  assert.equal(calls.length, 5);
+  assert.deepEqual([calls[4][1].style.outlineEnabled, calls[4][1].style.projection45], [false, true]);
+  sendStyle(plugin);
+  assert.equal(calls.length, 5, '投影状态未变时不重复下发');
+  plugin.option.projection45 = false;
+  plugin.option.outline = true;
+  sendStyle(plugin);
+  assert.equal(calls.length, 6, '从投影切回描边也要重发样式');
+  assert.deepEqual([calls[5][1].style.outlineEnabled, calls[5][1].style.projection45], [true, false]);
+}
+
+{
+  // 描边选项属于用户存档白名单；旧 ver2 存档没有这两个字段时由默认值接管，不要求升版本。
+  const storage = new Map();
+  const fakeStorage = { setItem: (k, v) => storage.set(k, v) };
+  const saveConfig = new Function('CONFIG_KEY', 'CONFIG_VER', 'OUTLINE_SCALE_VER', 'localStorage', extractFn(src, 'saveConfig') + '\nreturn saveConfig;')('bplayer_danmaku_config', 2, 2, fakeStorage);
+  saveConfig({ speed: 20, antiOverlap: true, synchronousPlayback: true, fontSize: 25, theme: 'light', margin: [10, '75%'], modes: [0, 1, 2], opacity: 1, outline: false, outlineStrength: 0.65, projection45: true, ignored: 'x' });
+  let saved = JSON.parse(storage.get('bplayer_danmaku_config'));
+  assert.equal(saved.outline, false);
+  assert.equal(saved.outlineStrength, 0.65);
+  assert.equal(saved.projection45, true, '投影开关也要落盘');
+  assert.equal(saved.outlineScaleVer, 2, '存档标记新版界面值，避免下次误当旧版倍率再除一次');
+  assert.equal('ignored' in saved, false);
+  assert.equal(saved.ver, 2);
+  saveConfig({ outline: 1, outlineStrength: 1, projection45: false });
+  saved = JSON.parse(storage.get('bplayer_danmaku_config'));
+  assert.equal(saved.outline, true, '只有明确 false 才关闭描边');
+  assert.equal(saved.projection45, false);
+}
+
+{
+  // 旧版把 outlineStrength 直接存成实际倍率（最大0.75）；新版界面100%应迁移成1，而不是悄悄变细。
+  let raw = null;
+  const fakeStorage = { getItem: () => raw, setItem: (k, v) => { raw = v; } };
+  const loadSavedConfig = new Function('CONFIG_KEY', 'CONFIG_VER', 'OUTLINE_SCALE_VER', 'localStorage', 'snapSpeed', extractFn(src, 'loadSavedConfig') + '\nreturn loadSavedConfig;')('bplayer_danmaku_config', 2, 2, fakeStorage, (x) => x);
+  raw = JSON.stringify({ ver: 2, speed: 20, outline: true, outlineStrength: 0.75 });
+  let c = loadSavedConfig();
+  assert.equal(c.outlineStrength, 1, '旧版最大档0.75迁移为新版界面100%');
+  assert.equal(c.speed, 20, '迁移描边不丢其它弹幕设置');
+  assert.equal('outlineScaleVer' in c, false, '标记不传给插件');
+  raw = JSON.stringify({ ver: 2, outlineStrength: 0.6 });
+  assert.ok(Math.abs(loadSavedConfig().outlineStrength - 0.8) < 1e-9, '旧版0.6迁移为界面80%');
+  raw = JSON.stringify({ ver: 2, outlineScaleVer: 2, outlineStrength: 0.75 });
+  assert.equal(loadSavedConfig().outlineStrength, 0.75, '新版用户主动选的界面75%不能再次除0.75');
 }
 
 {

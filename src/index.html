@@ -483,6 +483,8 @@
    * 弹幕一多（满屏 20+ 条）就是 20+ 个 4K 合成层的 4 层模糊阴影，核显合成带宽吃不住，
    * 表现为「走两步停一步」（mpv 画面本身不掉帧，卡的只有 WebView 这层）。
    * perspective 对纯 2D 位移没有作用，去掉；阴影从 4 层压到 1 层，视觉差异很小。
+   * 弹幕设置里的描边开关/强度只缩放这一层兜底阴影（插件用内联 !important 实时更新，关闭为 none）；
+   * 它不是原生层的形态学外描边，不要用这里的 CSS 参数推算原生半径。
    * contain:layout 让弹幕的增删不触发整页重排。 */
   .art-danmuku > div {
     perspective: none !important;
@@ -730,6 +732,8 @@
   var CONFIG_KEY = 'bplayer_danmaku_config';
   // 1.2.6：弹幕默认改为 极慢 / 同步速度 / 显示区域 1/4 / 不透明 100%，旧存档按新默认走一次
   var CONFIG_VER = 2;
+  // 描边设置第2版：outlineStrength 存界面值 0.5..1（100%=当前最强）。旧版存的是后端倍率 0.5..0.75，读取时换算并保留其它设置。
+  var OUTLINE_SCALE_VER = 2;
 
   /* ---- 应用设置（齿轮页）：画面适配 + 循环方式；音轨/字幕全由 mpv 直接处理，没有开关 ---- */
   var SETTINGS_KEY = 'bplayer_settings';
@@ -1247,6 +1251,9 @@
       antiOverlap: true,         // 防止弹幕重叠
       synchronousPlayback: true, // 同步视频速度
       fontSize: 25,
+      outline: true,             // 外描边开关；关闭后原生只保留字形填充覆盖率
+      outlineStrength: 1,        // 界面显示 100%，原生/兜底都只施加 0.75 倍物理强度（等于旧版最大档的实际效果）
+      projection45: false,       // 斜45度硬投影；开启时原生轮廓关闭，描边强度忽略
       theme: 'light',
       margin: [10, '75%'],       // 显示区域 1/4（插件里 MARGIN 的档位值）
       opacity: 100,              // 不透明度，插件按 0~100 取值
@@ -1262,6 +1269,11 @@
       if (c.ver !== CONFIG_VER) return {};
       delete c.ver;
       if (typeof c.speed === 'number') c.speed = snapSpeed(c.speed);
+      // 旧版 outlineStrength 是实际倍率（默认/最大0.75）；新版统一成界面值，100%在渲染时再乘0.75。
+      if (c.outlineScaleVer !== OUTLINE_SCALE_VER && typeof c.outlineStrength === 'number' && isFinite(c.outlineStrength)) {
+        c.outlineStrength = Math.max(0.5, Math.min(1, c.outlineStrength / 0.75));
+      }
+      delete c.outlineScaleVer;
       return c;
     } catch (e) { return {}; }
   }
@@ -1273,6 +1285,10 @@
         antiOverlap: opt.antiOverlap,
         synchronousPlayback: opt.synchronousPlayback,
         fontSize: opt.fontSize,
+        outline: opt.outline !== false,
+        outlineStrength: opt.outlineStrength,
+        projection45: opt.projection45 === true,
+        outlineScaleVer: OUTLINE_SCALE_VER,
         theme: opt.theme,
         margin: opt.margin,
         modes: opt.modes,
@@ -1396,6 +1412,10 @@
     }
     marginTop = Math.max(0, Math.min(0.9, marginTop));
     marginBottom = Math.max(0, Math.min(0.9, marginBottom));
+    var outlineStrength = Number(o.outlineStrength);
+    if (o.outlineStrength == null || !isFinite(outlineStrength)) outlineStrength = 1;
+    // 界面 100% 只代表允许的最大强度；原生半径的实际倍率最多 0.75（沿用已校准的旧版最大效果）。
+    outlineStrength = Math.max(0.5, Math.min(1, outlineStrength)) * 0.75;
     return {
       fontSize: fs,
       opacity: opacity,
@@ -1403,7 +1423,10 @@
       marginTop: marginTop,
       marginBottom: marginBottom,
       modes: (o.modes && o.modes.length !== undefined) ? o.modes.slice() : [0, 1, 2],
-      antiOverlap: o.antiOverlap !== false
+      antiOverlap: o.antiOverlap !== false,
+      outlineEnabled: o.projection45 !== true && o.outline !== false,
+      outlineStrength: outlineStrength,
+      projection45: o.projection45 === true
     };
   }
 
