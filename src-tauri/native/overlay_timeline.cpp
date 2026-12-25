@@ -192,16 +192,11 @@ BuildResult buildTimeline(std::vector<TimelineInput> items,
     }
     if (cancel.load(std::memory_order_relaxed)) return cancelledResult();
 
-    if (candidates.empty()) {
-        return TimelineBuilderAccess::finish(style, items, candidates, {}, generation, invalid, tooWide);
-    }
-
     float usableTop = 0.0f, usableBottom = 0.0f, laneHeight = 0.0f;
     int lanes = 0;
     const bool geometry = laneGeometry(style, usableTop, usableBottom, lanes, laneHeight);
-    if (!geometry) {
-        BuildResult result = TimelineBuilderAccess::finish(style, items, candidates, {}, generation, invalid, tooWide);
-        return result;
+    if (candidates.empty() || !geometry) {
+        return TimelineBuilderAccess::finish(style, items, candidates, {}, generation, invalid, tooWide);
     }
 
     std::vector<LaneInput> laneInputs;

@@ -287,14 +287,12 @@ export function summarizeTrace(rows, options = {}) {
 
 function makeRows({ refreshHz = 165, count = 3600, fps = refreshHz, start = 0, playing = true, drawMs = 0.4, xAt = null } = {}) {
   const rows = [];
-  let media = start * 1000;
   const dt = 1000 / fps;
   const vw = 1920, width = 240, durMs = 20000;
   for (let i = 0; i < count; i++) {
     const t = i * dt;
-    if (i > 0) media += (1000 / refreshHz) * (fps / refreshHz);
-    // 默认让媒体时间与墙钟同速（fps 只控制出帧快慢，媒体时间仍按 165Hz 采样基准前进）。
-    if (i > 0) media = start * 1000 + t;
+    // 媒体时间始终与墙钟同速，fps 只控制出帧间隔。
+    const media = start * 1000 + t;
     const x = xAt ? xAt(i, t, media) : vw - ((media - start * 1000) / durMs) * (vw + width);
     rows.push({
       frame: i,
@@ -390,16 +388,12 @@ function testSynthetic() {
     paused[i].media_ms = hold.media_ms;
     paused[i].first_x_px = hold.first_x_px;
   }
-  const firstAfter = paused[180];
-  const saved = { x: firstAfter.first_x_px, media: firstAfter.media_ms };
   // 暂停期间媒体时钟冻结，恢复第一帧从冻结位置继续走一个正常采样步长。
   for (let i = 180; i < paused.length; i++) {
-    const k = i - 120; // 暂停期间墙钟仍流逝，但媒体只推进恢复后的时间
     const media = hold.media_ms + (i - 179) * 1; // 1ms per frame ≈ 165Hz
     paused[i].media_ms = media;
     paused[i].first_x_px = 1920 - ((media - hold.media_ms) / 20000) * (1920 + 240);
   }
-  void firstAfter; void saved;
   const rp = summarizeTrace(paused, { refreshHz: 165, minFrames: 0 });
   assert.equal(rp.s2.pausedFrames, 60);
   assert.equal(rp.s2.frozen, 0, '暂停帧不能被算成播放冻结');
@@ -460,9 +454,7 @@ function testSynthetic() {
   assert.equal(parsed[1].playing, false);
   assert.equal(parsed[1].discontinuity, true);
   assert.equal(parsed[1].wait_ms, null);
-  const html = '<script>throw new Error("不要执行轨迹内容")</script>';
   assert.equal(parseTraceCsv('qpc_s,interval_ms,media_ms,playing\n0,,0,1\n').length, 1);
-  assert.ok(html.length > 0);
 }
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];

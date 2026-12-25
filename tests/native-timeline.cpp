@@ -52,7 +52,6 @@ static TimelineStyle style(int width = 1000, int height = 600, float fontSize = 
                            bool antiOverlap = true) {
     TimelineStyle s;
     s.fontSize = fontSize;
-    s.strokeWidth = std::max(1.0f, fontSize * 0.065f);
     s.marginTopFraction = marginTop;
     s.marginBottomFraction = marginBottom;
     s.speedSeconds = speed;

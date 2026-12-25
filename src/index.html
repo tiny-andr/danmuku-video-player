@@ -1441,8 +1441,8 @@
 
   // 原生路径唯一队列出口：整份已过滤列表按 media 秒一次性下发；原生层不再抽样/滤词。
   function nativeDanmakuSendAll() {
-    var raw = danmakuQueue();
     if (!nativeDanmaku.active) return [];
+    var raw = danmakuQueue();
     var items = [];
     for (var i = 0; i < raw.length; i++) {
       var d = raw[i];

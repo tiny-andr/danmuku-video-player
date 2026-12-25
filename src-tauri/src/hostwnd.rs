@@ -263,7 +263,8 @@ pub fn create_host(parent_hwnd: isize) -> Result<isize, String> {
     register_class(hinst)?;
     register_backdrop_class(hinst)?;
     let main = parent_hwnd as HWND;
-    if BACKDROP.load(Ordering::Acquire) == 0 || !is_window(BACKDROP.load(Ordering::Acquire)) {
+    let backdrop = BACKDROP.load(Ordering::Acquire);
+    if backdrop == 0 || !is_window(backdrop) {
         create_backdrop(hinst)?;
     }
     if MAIN_ORIG_WNDPROC.load(Ordering::Acquire) == 0 {

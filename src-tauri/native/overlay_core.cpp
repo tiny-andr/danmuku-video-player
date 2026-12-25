@@ -88,6 +88,33 @@ float clampFloat(float value, float lo, float hi) {
     return std::max(lo, std::min(hi, value));
 }
 
+std::wstring chooseFontFamily(IDWriteFactory* dwrite) {
+    const wchar_t* candidates[] = {L"SimHei", L"Microsoft YaHei UI", L"Microsoft YaHei", L"Microsoft JhengHei", L"Segoe UI"};
+    if (!dwrite) return L"";
+    ComPtr<IDWriteFontCollection> collection;
+    if (FAILED(dwrite->GetSystemFontCollection(&collection, FALSE)) || !collection) return L"";
+    for (const wchar_t* cand : candidates) {
+        UINT32 idx = 0;
+        BOOL exists = FALSE;
+        if (SUCCEEDED(collection->FindFamilyName(cand, &idx, &exists)) && exists) return cand;
+    }
+    return L"";
+}
+
+ComPtr<IDWriteTextFormat> createTextFormat(IDWriteFactory* dwrite, const std::wstring& family,
+                                           float fontSize, HRESULT* hrOut = nullptr) {
+    ComPtr<IDWriteTextFormat> fmt;
+    HRESULT hr = dwrite->CreateTextFormat(family.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                          fontSize, L"zh-cn", &fmt);
+    if (hrOut) *hrOut = hr;
+    if (FAILED(hr) || !fmt) return nullptr;
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    return fmt;
+}
+
 bool allowedFrameLimit(uint32_t fps) {
     switch (fps) {
         case 0u:
@@ -213,12 +240,10 @@ struct Snapshot {
     int height = 0;
     uint64_t queueGeneration = 0;
     uint64_t layoutGeneration = 0;
-    double createdAt = 0.0;
 };
 
 struct Health {
     uint32_t status = 0; // 0 ok / 1 recovering / 2 error
-    uint32_t frameLimit = 0;
     uint64_t frames = 0;
     uint64_t framesWithContent = 0;
     uint64_t lastActive = 0;
@@ -239,7 +264,6 @@ struct Shared {
     // 输入（Tauri 线程写，渲染/排布线程读）
     bool active = false;
     bool playing = false;
-    double rate = 1.0;
     int width = 0;
     int height = 0;
     uint32_t frameLimit = 0;
@@ -267,8 +291,6 @@ struct Shared {
     uint64_t rejectedTooWide = 0;
     uint64_t storedItems = 0;
     uint64_t requestedItems = 0;
-    uint64_t queueInvalid = 0;
-    uint64_t queueBudgetDropped = 0;
 
     Health health;
 
@@ -419,29 +441,11 @@ public:
     }
 
 private:
-    std::wstring chooseFamily() {
-        const wchar_t* candidates[] = {L"SimHei", L"Microsoft YaHei UI", L"Microsoft YaHei", L"Microsoft JhengHei", L"Segoe UI"};
-        ComPtr<IDWriteFontCollection> collection;
-        if (FAILED(dwrite_->GetSystemFontCollection(&collection, FALSE)) || !collection) return L"";
-        for (const wchar_t* cand : candidates) {
-            UINT32 idx = 0;
-            BOOL exists = FALSE;
-            if (SUCCEEDED(collection->FindFamilyName(cand, &idx, &exists)) && exists) return cand;
-        }
-        return L"";
-    }
-
     bool ensureMeasureFormat(float fontSize) {
         if (!dwrite_) return false;
         if (format_ && std::fabs(fontSize - formatSize_) < 0.001f) return true;
-        ComPtr<IDWriteTextFormat> fmt;
-        HRESULT hr = dwrite_->CreateTextFormat(family_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                               fontSize, L"zh-cn", &fmt);
-        if (FAILED(hr) || !fmt) return false;
-        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        ComPtr<IDWriteTextFormat> fmt = createTextFormat(dwrite_.Get(), family_, fontSize);
+        if (!fmt) return false;
         format_ = fmt;
         formatSize_ = fontSize;
         return true;
@@ -461,7 +465,7 @@ private:
     void run() {
         HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                          reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()));
-        if (SUCCEEDED(hr) && dwrite_) family_ = chooseFamily();
+        if (SUCCEEDED(hr) && dwrite_) family_ = chooseFontFamily(dwrite_.Get());
         for (;;) {
             std::shared_ptr<const std::vector<QueueItem>> queue;
             std::shared_ptr<const Style> style;
@@ -533,7 +537,6 @@ private:
             } else {
                 bplayer::TimelineStyle ts;
                 ts.fontSize = style->fontSize;
-                ts.strokeWidth = std::max(1.0f, style->fontSize * 0.065f);
                 ts.marginTopFraction = style->marginTop;
                 ts.marginBottomFraction = style->marginBottom;
                 ts.speedSeconds = style->speedSeconds;
@@ -563,7 +566,6 @@ private:
                 snap->height = height;
                 snap->queueGeneration = queueGeneration;
                 snap->layoutGeneration = layoutGeneration;
-                snap->createdAt = qpcSeconds();
                 shared_->snapshot = std::move(snap);
                 ++shared_->layoutBuilds;
                 shared_->acceptedItems = static_cast<uint32_t>(std::min<size_t>(result.accepted, UINT32_MAX));
@@ -705,14 +707,9 @@ private:
     void bake(const Job& job, BakedSprite& out, ID2D1Factory1* factory, IWICImagingFactory* wic,
                      IDWriteFactory* dwrite, ComPtr<IDWriteTextFormat>& format, float& formatSize) {
         if (std::fabs(job.fontSize - formatSize) >= 0.01f) {
-            format.Reset();
-            HRESULT fr = dwrite->CreateTextFormat(family_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                                  DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                  job.fontSize, L"zh-cn", &format);
-            if (FAILED(fr) || !format) return;
-            format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            ComPtr<IDWriteTextFormat> next = createTextFormat(dwrite, family_, job.fontSize);
+            if (!next) return;
+            format = next;
             formatSize = job.fontSize;
         }
         ComPtr<IDWriteTextLayout> layout;
@@ -900,7 +897,6 @@ private:
         uint32_t pixelStride = 0;
         float width = 0.0f;
         float height = 0.0f;
-        float outlineWidth = 1.0f;
         uint32_t padding = 0;
         uint32_t bitmapW = 0;
         uint32_t bitmapH = 0;
@@ -1268,17 +1264,10 @@ float4 PSMain(PSIn i) : SV_Target {
         if (dcomp_) dcomp_->Commit();
         layouts_.clear();
         textFormat_.Reset();
-        fillBrush_.Reset();
-        outlineBrush_.Reset();
-        strokeStyle_.Reset();
         dwrite_.Reset();
         dcompVisual_.Reset();
         dcompTarget_.Reset();
         dcomp_.Reset();
-        d2dCtx1_.Reset();
-        d2dCtx_.Reset();
-        d2dDevice_.Reset();
-        d2dFactory_.Reset();
         dxgiFactory_.Reset();
         dxgiDevice_.Reset();
         d3dCtx_.Reset();
@@ -1291,19 +1280,8 @@ float4 PSMain(PSIn i) : SV_Target {
     }
 
     bool chooseFont() {
-        // 与旧实现保持相同候选顺序，避免为了流畅度悄悄换字体。
-        const wchar_t* candidates[] = {L"SimHei", L"Microsoft YaHei UI", L"Microsoft YaHei", L"Microsoft JhengHei", L"Segoe UI"};
-        ComPtr<IDWriteFontCollection> collection;
-        if (FAILED(dwrite_->GetSystemFontCollection(&collection, FALSE)) || !collection) return false;
-        for (const wchar_t* cand : candidates) {
-            UINT32 idx = 0;
-            BOOL exists = FALSE;
-            if (SUCCEEDED(collection->FindFamilyName(cand, &idx, &exists)) && exists) {
-                fontFamily_ = cand;
-                return true;
-            }
-        }
-        return false;
+        fontFamily_ = chooseFontFamily(dwrite_.Get());
+        return !fontFamily_.empty();
     }
 
     // 字形格式和描边参数一起决定 sprite 像素；任一项变化都要让旧位图/在途编组失效。
@@ -1315,17 +1293,12 @@ float4 PSMain(PSIn i) : SV_Target {
                                  std::fabs(outlineStrength - textOutlineStrength_) < 0.001f;
         if (sameFormat && sameOutline) return true;
         if (!sameFormat) {
-            ComPtr<IDWriteTextFormat> fmt;
-            HRESULT hr = dwrite_->CreateTextFormat(fontFamily_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                                   DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                   fontSize, L"zh-cn", &fmt);
-            if (FAILED(hr) || !fmt) {
+            HRESULT hr = S_OK;
+            ComPtr<IDWriteTextFormat> fmt = createTextFormat(dwrite_.Get(), fontFamily_, fontSize, &hr);
+            if (!fmt) {
                 trace("CreateTextFormat failed %s", hexHr(hr).c_str());
                 return false;
             }
-            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             textFormat_ = fmt;
             textFontSize_ = fontSize;
         }
@@ -1362,10 +1335,10 @@ float4 PSMain(PSIn i) : SV_Target {
         // 界面显示 50%..100%，但传给原生的是物理倍率0.375..0.75；界面100%对应这里的0.75，即旧版最大描边（25px@DPR1有效1.875px）。
         // 强度只缩放半径；旧的固定彩色笔画 3×3 近似已淘汰。关闭传 0，让 bake 完全不生成外环。
         const float baseOutline = std::max(2.0f, textFontSize_ * 0.10f);
-        entry.outlineWidth = (!textProjection45_ && textOutlineEnabled_)
+        const float outlineWidth = (!textProjection45_ && textOutlineEnabled_)
             ? std::min(24.0f, baseOutline * textOutlineStrength_)
             : 0.0f;
-        if (!baker_.request(entry.requestId, key, textFontSize_, entry.outlineWidth, textProjection45_)) {
+        if (!baker_.request(entry.requestId, key, textFontSize_, outlineWidth, textProjection45_)) {
             entry.state = SpriteState::Failed;
             ++layoutFailures_;
         }
@@ -1981,6 +1954,17 @@ float4 PSMain(PSIn i) : SV_Target {
         updateHealth(2, hr);
     }
 
+    void handleTargetFailure() {
+        HRESULT hr = lastGraphicsHr_;
+        if (bplayer::classifyHresult(hr) == bplayer::HResultKind::Recoverable) beginRecovery(hr);
+        else latchFatal(hr == S_OK ? E_FAIL : hr);
+    }
+
+    void handleSubmitFailure(const SubmitResult& r) {
+        if (r.kind == SubmitKind::Fault) beginRecovery(r.hr);
+        else latchFatal(r.hr);
+    }
+
     HWND hwnd_ = nullptr;
     bool cpuMode_ = false;
     HWND layerHwnd_ = nullptr;
@@ -2015,10 +1999,6 @@ float4 PSMain(PSIn i) : SV_Target {
     ComPtr<ID3D11DeviceContext> d3dCtx_;
     ComPtr<IDXGIDevice> dxgiDevice_;
     ComPtr<IDXGIFactory2> dxgiFactory_;
-    ComPtr<ID2D1Factory1> d2dFactory_;
-    ComPtr<ID2D1Device> d2dDevice_;
-    ComPtr<ID2D1DeviceContext> d2dCtx_;
-    ComPtr<ID2D1DeviceContext1> d2dCtx1_;
     ComPtr<IDCompositionDevice> dcomp_;
     ComPtr<IDCompositionTarget> dcompTarget_;
     ComPtr<IDCompositionVisual> dcompVisual_;
@@ -2038,9 +2018,6 @@ float4 PSMain(PSIn i) : SV_Target {
     ComPtr<IDWriteFactory> dwrite_;
     SpriteBaker baker_;
     ComPtr<IDWriteTextFormat> textFormat_;
-    ComPtr<ID2D1SolidColorBrush> fillBrush_;
-    ComPtr<ID2D1SolidColorBrush> outlineBrush_;
-    ComPtr<ID2D1StrokeStyle> strokeStyle_;
     std::wstring fontFamily_;
     float textFontSize_ = 0.0f;
     bool textOutlineEnabled_ = true;
@@ -2174,16 +2151,13 @@ void Renderer::run(const std::shared_ptr<Shared>& shared) {
         if (!active) {
             if (width > 0 && height > 0 && !surfaceClear_) {
                 if (!ensureTarget(width, height)) {
-                    HRESULT hr = lastGraphicsHr_;
-                    if (bplayer::classifyHresult(hr) == bplayer::HResultKind::Recoverable) beginRecovery(hr);
-                    else latchFatal(hr == S_OK ? E_FAIL : hr);
+                    handleTargetFailure();
                     continue;
                 }
                 clock.read(qpcSeconds());
                 const SubmitResult r = drawEmpty(0.0, false, width, height, qpcSeconds());
                 if (r.kind == SubmitKind::Fault || r.kind == SubmitKind::Fatal) {
-                    if (r.kind == SubmitKind::Fault) beginRecovery(r.hr);
-                    else { lastFatalHr_ = r.hr; latchFatal(r.hr); }
+                    handleSubmitFailure(r);
                     continue;
                 }
                 surfaceClear_ = true;
@@ -2211,9 +2185,7 @@ void Renderer::run(const std::shared_ptr<Shared>& shared) {
             if ((dirtySignal || pausedNeedsDraw || discontinuity) && width > 0 && height > 0) {
                 pausedNeedsDraw = false;
                 if (!ensureTarget(width, height)) {
-                    HRESULT hr = lastGraphicsHr_;
-                    if (bplayer::classifyHresult(hr) == bplayer::HResultKind::Recoverable) beginRecovery(hr);
-                    else latchFatal(hr == S_OK ? E_FAIL : hr);
+                    handleTargetFailure();
                     continue;
                 }
                 const double now = qpcSeconds();
@@ -2234,8 +2206,7 @@ void Renderer::run(const std::shared_ptr<Shared>& shared) {
                     r = drawEmpty(media, false, width, height, now);
                 }
                 if (r.kind == SubmitKind::Fault || r.kind == SubmitKind::Fatal) {
-                    if (r.kind == SubmitKind::Fault) beginRecovery(r.hr);
-                    else { lastFatalHr_ = r.hr; latchFatal(r.hr); }
+                    handleSubmitFailure(r);
                     continue;
                 }
                 surfaceClear_ = !hasDrawable;
@@ -2265,69 +2236,26 @@ void Renderer::run(const std::shared_ptr<Shared>& shared) {
         waitForFrameSlot();
         const double now = qpcSeconds();
         const double media = clock.read(now);
-        if (!snapshot) {
+        const bool invisible = !snapshot || snapshot->style.opacity <= 0.001f || snapshot->timeline->items().empty();
+        if (!invisible) snapshot->timeline->active(media, scratch);
+        if (invisible || scratch.empty()) {
             if (!surfaceClear_) {
                 if (!ensureTarget(width, height)) {
-                    HRESULT hr = lastGraphicsHr_;
-                    if (bplayer::classifyHresult(hr) == bplayer::HResultKind::Recoverable) beginRecovery(hr);
-                    else latchFatal(hr == S_OK ? E_FAIL : hr);
+                    handleTargetFailure();
                     continue;
                 }
                 const SubmitResult r = drawEmpty(media, true, width, height, now);
                 if (r.kind == SubmitKind::Fault || r.kind == SubmitKind::Fatal) {
-                    if (r.kind == SubmitKind::Fault) beginRecovery(r.hr);
-                    else { lastFatalHr_ = r.hr; latchFatal(r.hr); }
+                    handleSubmitFailure(r);
                     continue;
                 }
                 surfaceClear_ = true;
             }
-            waitForChange(snapshot, 4);
-            continue;
-        }
-        const bool invisible = snapshot->style.opacity <= 0.001f || snapshot->timeline->items().empty();
-        if (invisible) {
-            if (!surfaceClear_) {
-                if (!ensureTarget(width, height)) {
-                    HRESULT hr = lastGraphicsHr_;
-                    if (bplayer::classifyHresult(hr) == bplayer::HResultKind::Recoverable) beginRecovery(hr);
-                    else latchFatal(hr == S_OK ? E_FAIL : hr);
-                    continue;
-                }
-                const SubmitResult r = drawEmpty(media, true, width, height, now);
-                if (r.kind == SubmitKind::Fault || r.kind == SubmitKind::Fatal) {
-                    if (r.kind == SubmitKind::Fault) beginRecovery(r.hr);
-                    else { lastFatalHr_ = r.hr; latchFatal(r.hr); }
-                    continue;
-                }
-                surfaceClear_ = true;
-            }
-            waitForChange(snapshot, static_cast<int>(kIdlePollSeconds * 1000.0));
-            continue;
-        }
-        snapshot->timeline->active(media, scratch);
-        if (scratch.empty()) {
-            if (!surfaceClear_) {
-                if (!ensureTarget(width, height)) {
-                    HRESULT hr = lastGraphicsHr_;
-                    if (bplayer::classifyHresult(hr) == bplayer::HResultKind::Recoverable) beginRecovery(hr);
-                    else latchFatal(hr == S_OK ? E_FAIL : hr);
-                    continue;
-                }
-                const SubmitResult r = drawEmpty(media, true, width, height, now);
-                if (r.kind == SubmitKind::Fault || r.kind == SubmitKind::Fatal) {
-                    if (r.kind == SubmitKind::Fault) beginRecovery(r.hr);
-                    else { lastFatalHr_ = r.hr; latchFatal(r.hr); }
-                    continue;
-                }
-                surfaceClear_ = true;
-            }
-            waitForChange(snapshot, static_cast<int>(kIdlePollSeconds * 1000.0));
+            waitForChange(snapshot, snapshot ? static_cast<int>(kIdlePollSeconds * 1000.0) : 4);
             continue;
         }
         if (!ensureTarget(width, height)) {
-            HRESULT hr = lastGraphicsHr_;
-            if (bplayer::classifyHresult(hr) == bplayer::HResultKind::Recoverable) beginRecovery(hr);
-            else latchFatal(hr == S_OK ? E_FAIL : hr);
+            handleTargetFailure();
             continue;
         }
         if (!ensureTextStyle(snapshot->style.fontSize, snapshot->style.outlineEnabled,
@@ -2338,8 +2266,7 @@ void Renderer::run(const std::shared_ptr<Shared>& shared) {
         const double frameStart = qpcSeconds();
         const SubmitResult r = drawAndPresent(snapshot.get(), &scratch, media, true, width, height, frameStart);
         if (r.kind == SubmitKind::Fault || r.kind == SubmitKind::Fatal) {
-            if (r.kind == SubmitKind::Fault) beginRecovery(r.hr);
-            else { lastFatalHr_ = r.hr; latchFatal(r.hr); }
+            handleSubmitFailure(r);
             continue;
         }
         surfaceClear_ = false;
@@ -2465,24 +2392,16 @@ void bplayer_overlay_set_queue(void* handle, const BplayerOverlayItem* items, ui
     auto* overlay = static_cast<Overlay*>(handle);
     if (!overlay) return;
     auto queue = std::make_shared<std::vector<QueueItem>>();
-    uint64_t invalid = 0, budgetDropped = 0;
-    if (count > kMaxQueueItems) {
-        budgetDropped += static_cast<uint64_t>(count - kMaxQueueItems);
-    }
     const uint32_t process = std::min<uint32_t>(count, kMaxQueueItems);
     if (items && process > 0) queue->reserve(std::min<uint32_t>(process, 65536));
     uint64_t totalUnits = 0;
     for (uint32_t i = 0; i < process; ++i) {
         const BplayerOverlayItem& src = items[i];
         if (!src.text || src.text_len == 0 || !std::isfinite(src.start) || src.mode > 2) {
-            ++invalid;
             continue;
         }
         const uint32_t len = std::min<uint32_t>(src.text_len, kMaxTextUnits);
-        if (totalUnits + len > kMaxTotalUnits) {
-            budgetDropped += static_cast<uint64_t>(process - i);
-            break;
-        }
+        if (totalUnits + len > kMaxTotalUnits) break;
         QueueItem item;
         item.text.assign(reinterpret_cast<const wchar_t*>(src.text), static_cast<size_t>(len));
         item.mode = src.mode;
@@ -2501,8 +2420,6 @@ void bplayer_overlay_set_queue(void* handle, const BplayerOverlayItem* items, ui
         ++s.queueGeneration;
         s.storedItems = s.queue->size();
         s.requestedItems = count;
-        s.queueInvalid = invalid;
-        s.queueBudgetDropped = budgetDropped;
         s.snapshot.reset(); // 内容代际变化立即撤下旧视频/旧过滤结果，透明等待新时间轴
         s.acceptedItems = 0;
         s.rejectedNoLane = s.rejectedInvalid = s.rejectedTooWide = 0;
@@ -2596,14 +2513,11 @@ void bplayer_overlay_sync(void* handle, double time, int playing, double rate, i
             changed = true;
             if (!newActive) {
                 s.playing = false;
-                s.rate = 1.0;
                 s.samples.clear(); // 不可见期间不积累旧会话样本
             }
             s.dirty = true;
         }
-        if (!newActive) {
-            // 不保留 raw 外推锚点；隐藏由 visibilityEpoch 通知渲染线程清透明。
-        } else {
+        if (newActive) {
             SyncSample sample;
             sample.positionSeconds = time;
             sample.observedSeconds = observed;
@@ -2615,7 +2529,6 @@ void bplayer_overlay_sync(void* handle, double time, int playing, double rate, i
             }
             s.samples.push_back(sample);
             s.playing = sample.playing;
-            s.rate = rate;
             changed = true;
         }
     }
@@ -2630,7 +2543,6 @@ void bplayer_overlay_set_frame_limit(void* handle, uint32_t fps) {
         std::lock_guard<std::mutex> lk(overlay->shared->mu);
         if (overlay->shared->frameLimit == fps) return;
         overlay->shared->frameLimit = fps;
-        overlay->shared->health.frameLimit = fps;
         overlay->shared->dirty = true;
     }
     overlay->shared->cvRender.notify_all();

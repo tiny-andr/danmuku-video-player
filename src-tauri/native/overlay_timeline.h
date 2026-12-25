@@ -22,7 +22,6 @@ struct TimelineInput {
 
 struct TimelineStyle { // 由原生 Style + 实际视口/字号换算；长度/字号为物理像素
     float fontSize = 25.0f;
-    float strokeWidth = 1.625f;
     float marginTopFraction = 0.0f;
     float marginBottomFraction = 0.25f;
     float speedSeconds = 20.0f;
