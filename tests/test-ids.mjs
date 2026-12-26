@@ -105,12 +105,45 @@ for (const id of ['densityClose', 'blockClose', 'audioClose', 'subtitleClose', '
   const tag = (src.match(new RegExp(`<button[^>]*id="${id}"[^>]*>`)) || [''])[0];
   ok(`关闭按钮 #${id} 有 aria-label`, /aria-label="[^"]+"/.test(tag), tag);
 }
-// 面板 role/aria
+// 弹幕密度/屏蔽/音轨/字幕是固定在右侧的**非模态**浮窗：不遮罩背景、不困住焦点，
+// aria-modal 必须是 false（只有设置/更新弹窗才是 aria-modal=true 的真模态）。
 for (const id of ['densityPanel', 'blockPanel', 'audioPanel', 'subtitlePanel']) {
   const tag = (markup.match(new RegExp(`<div[^>]*id="${id}"[^>]*>`)) || [''])[0];
-  ok(`面板 #${id} 有 role="dialog" aria-modal="true" aria-label`, /role="dialog"/.test(tag) && /aria-modal="true"/.test(tag) && /aria-label="[^"]+"/.test(tag), tag);
+  ok(`非模态浮窗 #${id} 有 role="dialog" aria-modal="false" aria-label`, /role="dialog"/.test(tag) && /aria-modal="false"/.test(tag) && /aria-label="[^"]+"/.test(tag), tag);
 }
 ok('index.html 不含 onclick= 内联事件', !src.includes('onclick='));
+
+// 无障碍回归护栏：以下语义曾缺失或被误设，退回去会让真实 UIA 树重新出现匿名控件/模态冲突。
+{
+  const tag = (id) => (markup.match(new RegExp(`<[a-z]+[^>]*id="${id}"[^>]*>`)) || [''])[0];
+  const ph = tag('placeholder');
+  ok('#placeholder 是带名称且可键盘聚焦的打开入口', /role="button"/.test(ph) && /tabindex="0"/.test(ph) && /aria-label="打开视频文件"/.test(ph), ph);
+  for (const id of ['btnSettings', 'btnPlaylist']) {
+    const t = tag(id);
+    ok(`#${id} 暴露 aria-expanded/controls 状态`, /aria-expanded="false"/.test(t) && /aria-controls="[^"]+"/.test(t), t);
+  }
+  const spl = tag('playlist');
+  ok('#playlist 关闭时 inert + aria-hidden，不进入可访问树', /aria-modal="false"/.test(spl) && /aria-hidden="true"/.test(spl) && /\binert\b/.test(spl), spl);
+  const sdlg = tag('settingsDialog');
+  ok('#settingsDialog 为真模态且可承接焦点', /role="dialog"/.test(sdlg) && /aria-modal="true"/.test(sdlg) && /tabindex="-1"/.test(sdlg), sdlg);
+  const live = tag('settingsLive');
+  ok('#settingsLive 是设置模态内的礼貌播报区', /role="status"/.test(live) && /aria-live="polite"/.test(live), live);
+  for (const id of ['settingsMask', 'updateMask']) {
+    const t = tag(id);
+    ok(`#${id} 遮罩只作布局容器（role=none），不暴露成匿名可点分组`, /role="none"/.test(t), t);
+  }
+  ok('更新进度条带 progressbar 角色/标签/数值条', (src.match(/role="progressbar"[^>]*aria-label="更新下载进度"[^>]*aria-valuemin="0"[^>]*aria-valuemax="100"[^>]*aria-valuenow="0"/g) || []).length >= 2, '需要两个更新下载进度节点');
+  ok('原生 range 叠层与滑块 role=none 适配器仍在',
+    src.includes("className = 'a11y-range a11y-progress-range'") && src.includes("className = 'a11y-range a11y-volume-range'") &&
+    src.includes("holder.setAttribute('role', 'none')") && src.includes("slider.setAttribute('role', 'none')") && src.includes("wrap.setAttribute('role', 'none')"),
+    '原生滑块叠层/role=none 包装缺失');
+  const subDelay = tag('subDelay');
+  ok('#subDelay 带 aria-valuetext', /aria-valuetext="[^"]+"/.test(subDelay), subDelay);
+  for (const fn of ['refreshAudioMenu', 'refreshSubtitleMenu']) {
+    const body = extractFn(src, fn);
+    ok(`${fn} 用原生 button + aria-pressed 表示可选轨道`, body.includes("createElement('button')") && body.includes("setAttribute('aria-pressed'"), '需保留原生按钮语义');
+  }
+}
 
 console.log(failed ? `\n${failed} FAILED test-ids` : '\nPASS test-ids');
 process.exit(failed ? 1 : 0);

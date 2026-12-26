@@ -397,6 +397,7 @@
   /* ---- 音轨菜单（浮窗复用 block-panel 外壳） ---- */
   .track-item {
     display: flex; align-items: center; gap: 8px;
+    width: 100%; text-align: left; font-family: inherit;
     padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
     background: #232733; color: var(--text); font-size: 12px;
     cursor: pointer; line-height: 1.5;
@@ -494,7 +495,57 @@
     contain: layout;
   }
   /* 原生弹幕层接管时整棵 Web 弹幕树退出合成；插件仍保留 visible 状态供控制栏开关使用。 */
-  body.bplayer-native-danmaku .art-danmuku { display: none !important; }</style>
+  body.bplayer-native-danmuku .art-danmuku { display: none !important; }
+
+  /* ---- 无障碍：键盘焦点、原生 range 覆盖层、非悬停也能展开 Artplayer/插件浮层 ----
+     只影响键盘/辅助技术聚焦与非鼠标路径；静态鼠标外观保持原样。 */
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
+  [role="button"]:focus-visible, [role="slider"]:focus-visible, [role="menuitem"]:focus-visible,
+  [role="menuitemradio"]:focus-visible, [role="checkbox"]:focus-visible, [role="radio"]:focus-visible {
+    outline: 2px solid #ff9dbb !important;
+    outline-offset: 2px !important;
+  }
+  /* 控件条贴近窗口底边，轮廓内收一点，避免被 .stage 的 overflow 裁掉。 */
+  #player [role="button"]:focus-visible { outline-offset: -3px !important; border-radius: 6px; }
+  #player .art-video-player:focus-within .art-bottom { opacity: 1 !important; }
+  #player .art-video-player:focus-within .art-bottom .art-controls,
+  #player .art-video-player:focus-within .art-bottom .art-progress { transform: translateY(0) !important; }
+  /* 原生 range 透明覆盖在厂商自绘滑条上：真正的 Slider/RangeValue 由它提供，视觉仍由原控件绘制。 */
+  #player .a11y-range {
+    position: absolute; inset: 0; width: 100%; height: 100%; margin: 0;
+    opacity: 0; cursor: pointer; z-index: 4; accent-color: var(--accent);
+  }
+  #player .art-control-progress:focus-within,
+  #player .apd-slider:focus-within,
+  #player .art-volume-slider:focus-within {
+    outline: 2px solid #ff9dbb; outline-offset: 3px; border-radius: 6px;
+  }
+  /* 音量浮层原本只在 :hover 时出现；音量图标获得焦点时也展开，Tab 才能进入音量原生滑条。 */
+  #player .art-control-volume:focus-within .art-volume-panel {
+    opacity: 1; pointer-events: auto; transform: translateY(0);
+  }
+  #player .art-control-volume:has(.a11y-range:focus-visible) { outline: 2px solid #ff9dbb; outline-offset: -3px; border-radius: 6px; }
+  /* 弹幕插件设置/样式浮层：键盘或读屏激活后固定展开，不依赖鼠标悬停。 */
+  #player .artplayer-plugin-danmuku .apd-config.a11y-open .apd-config-panel,
+  #player .artplayer-plugin-danmuku .apd-style.a11y-open .apd-style-panel {
+    opacity: 1; pointer-events: all;
+  }
+  #player .apd-config-icon:focus-visible, #player .apd-style-icon:focus-visible { outline-offset: 1px !important; border-radius: 4px; }
+  #player .artplayer-plugin-danmuku .apd-input:focus-visible { outline: 2px solid #ff9dbb !important; outline-offset: 2px !important; border-radius: 3px; }
+  #player .artplayer-plugin-danmuku [role="button"]:focus-visible,
+  #player .artplayer-plugin-danmuku [role="checkbox"]:focus-visible,
+  #player .artplayer-plugin-danmuku [role="radio"]:focus-visible { outline-offset: 2px !important; border-radius: 4px; }
+  #player .artplayer-plugin-danmuku .apd-other:focus-visible,
+  #player .artplayer-plugin-danmuku .apd-mode:focus-visible,
+  #player .artplayer-plugin-danmuku .apd-color:focus-visible { outline-offset: 3px !important; }
+  #player .art-settings [role="menuitem"]:focus-visible,
+  #player .art-settings [role="menuitemradio"]:focus-visible { outline-offset: -3px !important; border-radius: 6px; }
+  /* 仅读屏可见的模态内播报区：模态期间背景 inert，toast 不在可访问树里，设置变更用它在弹窗内播报。 */
+  .sr-only {
+    position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+  /* 设置/更新模态与右侧抽屉的 inactive 状态由 hidden/inert 表达，这里只保留键盘焦点环，不改静态布局。 */</style>
 <!-- mpv 播放层（P1）：native-timeline.js = 假 <video> 垫片（时间轴/事件），
      native-player.js = 接线层（window.DesktopNativePlayer / window.DesktopMpv）。
      必须排在下面那个主 IIFE 之前：createPlayer 构造 Artplayer 时要用它们。
@@ -504,13 +555,13 @@
 </head>
 <body>
 <div id="pageBg"></div>
-<div class="wrap">
+<div class="wrap" id="appMain">
   <div class="toolbar">
     <div class="field">
-      <button type="button" id="btnOpenVideo" class="btn-folder" title="选择本地视频文件" data-testid="toolbar.open-video">🎬 打开视频</button>
-      <button type="button" id="btnOpenFolder" class="btn-folder" title="选择剧集文件夹，生成播放列表" data-testid="toolbar.open-folder">📂 打开文件夹</button>
-      <button type="button" id="btnPlaylist" class="btn-folder" title="显示 / 隐藏剧集播放列表" data-testid="toolbar.playlist">📑 播放列表</button>
-      <button type="button" id="btnSettings" class="btn-folder" title="设置" data-testid="toolbar.settings">⚙ 设置</button>
+      <button type="button" id="btnOpenVideo" class="btn-folder" title="选择本地视频文件" data-testid="toolbar.open-video"><span aria-hidden="true">🎬</span> 打开视频</button>
+      <button type="button" id="btnOpenFolder" class="btn-folder" title="选择剧集文件夹，生成播放列表" data-testid="toolbar.open-folder"><span aria-hidden="true">📂</span> 打开文件夹</button>
+      <button type="button" id="btnPlaylist" class="btn-folder" title="显示 / 隐藏剧集播放列表" aria-controls="playlist" aria-expanded="false" data-testid="toolbar.playlist"><span aria-hidden="true">📑</span> 播放列表</button>
+      <button type="button" id="btnSettings" class="btn-folder" title="设置" aria-haspopup="dialog" aria-controls="settingsMask" aria-expanded="false" data-testid="toolbar.settings"><span aria-hidden="true">⚙</span> 设置</button>
     </div>
     <div class="chips">
       <div class="chip" id="chipVideo" data-testid="chip.video">未加载视频</div>
@@ -520,10 +571,10 @@
 
   <div class="stage" id="stage" data-testid="stage">
     <div id="player"></div>
-    <div class="placeholder" id="placeholder" data-testid="placeholder">
-      <div class="icon">📺</div>
+    <div class="placeholder" id="placeholder" role="button" tabindex="0" aria-label="打开视频文件" aria-describedby="placeholderHelp" data-testid="placeholder">
+      <div class="icon" aria-hidden="true">📺</div>
       <div class="title">拖入视频文件开始播放</div>
-      <div class="sub">
+      <div class="sub" id="placeholderHelp">
         拖入视频即开始播放，同目录同名弹幕自动加载（无需任何授权）<br />
         拖入整个文件夹生成剧集播放列表，点击换集、播完自动下一集<br />
         弹幕支持 B 站 XML（.xml）与 mybili 导出 JSON（.json）<br />
@@ -537,10 +588,10 @@
       <button type="button" class="resume-btn primary" id="resumeContinue" data-testid="resume.continue">继续播放</button>
     </div>
     <!-- 提示容器：放在播放器里绝对定位（见 .toast-stack），弹在画面左上角而不是正中 -->
-    <div class="toast-stack" id="toastStack" aria-live="polite" data-testid="toast.stack"></div>
+    <div class="toast-stack" id="toastStack" role="status" aria-label="通知" aria-live="polite" aria-relevant="additions text" data-testid="toast.stack"></div>
   </div>
 
-  <div class="infobar" id="infobar" hidden>
+  <div class="infobar" id="infobar" role="region" aria-label="媒体信息" hidden>
     <div class="info-item"><span class="info-k">时长</span><span class="info-v" id="infoDuration">—</span></div>
     <div class="info-item"><span class="info-k">分辨率</span><span class="info-v" id="infoRes">—</span></div>
     <div class="info-item"><span class="info-k">音轨</span><span class="info-v" id="infoAudio">—</span></div>
@@ -554,33 +605,33 @@
     <button type="button" class="btn-block" id="btnBlockEntry" title="设置弹幕屏蔽词" aria-label="设置弹幕屏蔽词" data-testid="control.block-entry">🚫 弹幕屏蔽</button>
   </div>
 
-  <div class="block-panel" id="densityPanel" role="dialog" aria-modal="true" aria-label="弹幕密度" data-testid="density.panel" hidden>
+  <div class="block-panel" id="densityPanel" role="dialog" aria-modal="false" aria-label="弹幕密度" data-testid="density.panel" hidden>
     <div class="block-head">
       <b>弹幕密度</b>
-      <span class="block-count" id="densityValue">不限</span>
+      <span class="block-count" id="densityValue" role="status" aria-live="polite">不限</span>
       <span class="spacer"></span>
       <button type="button" id="densityClose" title="关闭" aria-label="关闭弹幕密度" data-testid="density.close">✕</button>
     </div>
-    <input type="range" id="densityRange" aria-label="弹幕密度" data-testid="density.range" min="0" max="7" step="1" />
-    <div class="density-scale"><span>不限</span><span>20</span><span>12</span><span>8</span><span>5</span><span>3</span><span>2</span><span>1</span></div>
+    <input type="range" id="densityRange" aria-label="每秒弹幕上限" aria-describedby="densityStat" aria-valuetext="不限" data-testid="density.range" min="0" max="7" step="1" />
+    <div class="density-scale" aria-hidden="true"><span>不限</span><span>20</span><span>12</span><span>8</span><span>5</span><span>3</span><span>2</span><span>1</span></div>
     <div class="block-foot" id="densityStat" data-testid="density.stat">每秒最多放出几条，超出的直接丢弃</div>
     <div class="block-foot">改动即时生效并自动保存 · 同屏条数 ≈ 每秒条数 × 速度秒数</div>
   </div>
 
-  <div class="block-panel" id="blockPanel" role="dialog" aria-modal="true" aria-label="弹幕屏蔽" data-testid="block.panel" hidden>
+  <div class="block-panel" id="blockPanel" role="dialog" aria-modal="false" aria-label="弹幕屏蔽" data-testid="block.panel" hidden>
     <div class="block-head">
       <b>弹幕屏蔽</b>
-      <span class="block-count" id="blockCount"></span>
+      <span class="block-count" id="blockCount" role="status" aria-live="polite"></span>
       <span class="spacer"></span>
       <button type="button" id="blockClose" title="关闭" aria-label="关闭弹幕屏蔽" data-testid="block.close">✕</button>
     </div>
     <label class="switch"><input type="checkbox" id="blockEnabled" aria-label="启用屏蔽" data-testid="block.enabled" /><span>启用屏蔽</span></label>
     <label class="switch"><input type="checkbox" id="dedupeEnabled" aria-label="隐藏重复弹幕" data-testid="block.dedupe" /><span>隐藏重复弹幕</span></label>
-    <textarea id="blockWords" aria-label="屏蔽词" data-testid="block.words" spellcheck="false" placeholder="一行一个屏蔽词&#10;弹幕内容包含该词即被隐藏"></textarea>
-    <div class="block-foot">包含屏蔽词的弹幕将不再显示 · 改动即时生效并自动保存</div>
+    <textarea id="blockWords" aria-label="屏蔽词" aria-describedby="blockHelp" data-testid="block.words" spellcheck="false" placeholder="一行一个屏蔽词&#10;弹幕内容包含该词即被隐藏"></textarea>
+    <div class="block-foot" id="blockHelp">包含屏蔽词的弹幕将不再显示 · 改动即时生效并自动保存</div>
   </div>
 
-  <div class="block-panel" id="audioPanel" role="dialog" aria-modal="true" aria-label="音轨" data-testid="audio.panel" hidden>
+  <div class="block-panel" id="audioPanel" role="dialog" aria-modal="false" aria-label="音轨" data-testid="audio.panel" hidden>
     <div class="block-head">
       <b>音轨</b>
       <span class="block-count" id="audioTrackCount"></span>
@@ -591,7 +642,7 @@
     <div class="block-foot">点击切换音轨（mpv 直接解码，不转码、不生成缓存文件）</div>
   </div>
 
-  <div class="block-panel" id="subtitlePanel" role="dialog" aria-modal="true" aria-label="字幕" data-testid="subtitle.panel" hidden>
+  <div class="block-panel" id="subtitlePanel" role="dialog" aria-modal="false" aria-label="字幕" data-testid="subtitle.panel" hidden>
     <div class="block-head">
       <b>字幕</b>
       <span class="block-count" id="subtitleCount" data-testid="subtitle.count"></span>
@@ -611,9 +662,9 @@
       <div class="sub-row">
         <span class="sub-label">颜色</span>
         <div class="sub-colors" id="subColors" role="group" aria-label="字幕颜色" data-testid="subtitle.colors">
-          <button type="button" class="sub-color" data-color="#ffffff" aria-label="字幕颜色 白色"><i style="background:#ffffff"></i>白</button>
-          <button type="button" class="sub-color" data-color="#ffff00" aria-label="字幕颜色 黄色"><i style="background:#ffff00"></i>黄</button>
-          <button type="button" class="sub-color" data-color="#00ffff" aria-label="字幕颜色 青色"><i style="background:#00ffff"></i>青</button>
+          <button type="button" class="sub-color" data-color="#ffffff" aria-label="字幕颜色 白色" aria-pressed="true"><i style="background:#ffffff" aria-hidden="true"></i>白</button>
+          <button type="button" class="sub-color" data-color="#ffff00" aria-label="字幕颜色 黄色" aria-pressed="false"><i style="background:#ffff00" aria-hidden="true"></i>黄</button>
+          <button type="button" class="sub-color" data-color="#00ffff" aria-label="字幕颜色 青色" aria-pressed="false"><i style="background:#00ffff" aria-hidden="true"></i>青</button>
         </div>
       </div>
       <div class="sub-row">
@@ -622,16 +673,16 @@
       </div>
       <div class="sub-row">
         <span class="sub-label">延时</span>
-        <span class="sub-delay-val" id="subDelayValue">0.0s</span>
+        <span class="sub-delay-val" id="subDelayValue" aria-live="polite">0.0s</span>
       </div>
-      <input type="range" id="subDelay" aria-label="字幕延时" data-testid="subtitle.delay" min="-10" max="10" step="0.1" value="0" />
+      <input type="range" id="subDelay" aria-label="字幕延时" aria-valuetext="0.0 秒" aria-describedby="subDelayValue" data-testid="subtitle.delay" min="-10" max="10" step="0.1" value="0" />
       <div class="sub-actions">
         <button type="button" class="sub-btn" id="subReset" data-testid="subtitle.reset">重置为默认</button>
       </div>
     </div>
   </div>
 
-  <aside class="playlist" id="playlist" role="dialog" aria-modal="true" aria-label="剧集播放列表" data-testid="playlist.panel">
+  <aside class="playlist" id="playlist" role="dialog" aria-modal="false" aria-label="剧集播放列表" aria-hidden="true" inert data-testid="playlist.panel">
     <div class="pl-head">
       <b id="plTitle">📂 播放列表</b>
       <span id="plCount"></span>
@@ -641,8 +692,8 @@
   </aside>
 </div>
 
-  <div class="settings-mask" id="settingsMask" data-testid="settings.mask" hidden>
-    <div class="settings-modal" role="dialog" aria-modal="true" aria-label="设置">
+  <div class="settings-mask" id="settingsMask" role="none" data-testid="settings.mask" hidden>
+    <div class="settings-modal" id="settingsDialog" role="dialog" aria-modal="true" aria-label="设置" tabindex="-1">
       <div class="settings-head">
         <b>设置</b>
         <span class="spacer"></span>
@@ -651,6 +702,7 @@
 
       <div class="settings-row">
         <label><input type="checkbox" id="optAutostart" aria-label="开机自动启动" data-testid="settings.autostart" /> 开机自动启动</label>
+        <div class="update-status" id="autostartStatus" role="status" aria-live="polite" aria-atomic="true" hidden></div>
       </div>
 
       <div class="settings-section">
@@ -658,9 +710,9 @@
           <b>软件更新</b>
           <span class="settings-ver" id="settingsVer" data-testid="settings.version">版本 —</span>
         </div>
-        <div class="update-status" id="updStatus" aria-live="polite" data-testid="settings.update-status">尚未检查更新</div>
+        <div class="update-status" id="updStatus" role="status" aria-live="polite" aria-atomic="true" data-testid="settings.update-status">尚未检查更新</div>
         <div class="update-notes" id="updNotes" hidden></div>
-        <div class="update-progress" id="updProgress" hidden>
+        <div class="update-progress" id="updProgress" role="progressbar" aria-label="更新下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
           <div class="update-bar"><i id="updBar"></i></div>
           <div class="update-meta">
             <span id="updProgressText">正在下载…</span>
@@ -675,11 +727,12 @@
         <div class="settings-row">
           <label><input type="checkbox" id="optAutoUpdate" aria-label="启动时自动检查更新" checked /> 启动时自动检查更新</label>
         </div>
+        <div class="sr-only" id="settingsLive" role="status" aria-live="polite" aria-atomic="true"></div>
       </div>
     </div>
   </div>
 
-  <div class="update-mask" id="updateMask" hidden>
+  <div class="update-mask" id="updateMask" role="none" hidden>
     <div class="update-modal" role="dialog" aria-modal="true" aria-labelledby="updateDialogTitle" data-testid="update.dialog">
       <div class="update-title">
         <span class="update-icon" aria-hidden="true">
@@ -700,7 +753,7 @@
         <span id="updateDialogWarningText"></span>
         <button type="button" class="upd-btn" id="updateOpenReleases">打开发布页</button>
       </div>
-      <div class="update-progress" id="updateDialogProgress" hidden>
+      <div class="update-progress" id="updateDialogProgress" role="progressbar" aria-label="更新下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
         <div class="update-bar"><i id="updateDialogBar"></i></div>
         <div class="update-meta">
           <span id="updateDialogProgressText">正在下载…</span>
@@ -968,6 +1021,7 @@
     closeEl.type = 'button';
     closeEl.className = 'toast-close';
     closeEl.title = '关闭';
+    closeEl.setAttribute('aria-label', '关闭提示');
     closeEl.textContent = '✕';
     var barEl = document.createElement('div');
     barEl.className = 'toast-bar';
@@ -1139,6 +1193,7 @@
     var v = document.querySelector('#player video');
     if (!v) return;
     $('infoTime').textContent = fmtDuration(v.currentTime) + ' / ' + (isFinite(v.duration) && v.duration > 0 ? fmtDuration(v.duration) : '—');
+    if (typeof syncProgressRange === 'function') syncProgressRange();
   }
 
   /* ------------------------------------------------------------------ *
@@ -1651,6 +1706,7 @@
     mountStopControl();      // 停止播放，挂在左列最前面（播放按钮左边）
     mountNextControl();      // 手动下一集，挂在播放/暂停右边
     mountLoopSetting();      // 循环方式（列表 / 单集 / 随机），挂在齿轮菜单
+    installPlayerA11y();     // UIA/键盘语义增强：Artplayer 原生控件、弹幕插件、原生 range（不改 vendor）
 
     // 字幕样式：开播先套上存档那套（下发成 mpv 的 sub-* 属性；mpv 属性跨文件保留，
     // 换片时 desktopLoadVideo 会再强制重推一次延时/位置）
@@ -1962,6 +2018,12 @@
       if (p) window.__BplayerDesktop.loadVideo(p, null);
     });
   });
+  placeholder.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+      e.preventDefault();
+      placeholder.click();
+    }
+  });
 
   /* 速度档位取整：读取保存配置时对齐到 SPEED_STEPS 中的有效档位。
    * 只往「不更快」的方向吸附（取不小于原值的最慢档），升级后绝不会比原来快；
@@ -2052,7 +2114,83 @@
       var el = $(id);
       if (el) el.hidden = true;
     });
+    syncPanelAria();
   }
+
+  /* ---- 浮窗/抽屉无障碍状态（只做语义与焦点，不改鼠标显隐逻辑） ---- */
+  var PANEL_TRIGGERS = { densityPanel: 'ctlDensity', blockPanel: 'btnBlockEntry', audioPanel: 'btnAudioEntry', subtitlePanel: 'btnSubtitleEntry' };
+  function syncPanelAria() {
+    Object.keys(PANEL_TRIGGERS).forEach(function (pid) {
+      var panel = $(pid), trigger = $(PANEL_TRIGGERS[pid]);
+      if (!panel || !trigger) return;
+      trigger.setAttribute('aria-controls', pid);
+      trigger.setAttribute('aria-haspopup', 'dialog');
+      trigger.setAttribute('aria-expanded', panel.hidden ? 'false' : 'true');
+    });
+    var pl = $('playlist'), pb = $('btnPlaylist');
+    if (pl && pb) pb.setAttribute('aria-expanded', pl.classList.contains('open') ? 'true' : 'false');
+  }
+  function focusWhenVisible(el) {
+    if (!el || el.hidden || el.offsetParent === null) return false;
+    try { el.focus({ preventScroll: false }); } catch (e) { try { el.focus(); } catch (e2) { return false; } }
+    return true;
+  }
+  function activateOnEnterSpace(el) {
+    el.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+        e.preventDefault();
+        // 合成 click 与鼠标走同一个监听器，只执行一次原命令。
+        el.click();
+      }
+    });
+  }
+  function panelFocusTarget(id) {
+    if (id === 'densityPanel') return $('densityRange');
+    if (id === 'blockPanel') return $('blockEnabled');
+    if (id === 'audioPanel') return $('audioTrackList').querySelector('.track-item') || $('audioClose');
+    if (id === 'subtitlePanel') return $('subtitleList').querySelector('.track-item') || $('subtitleClose');
+    return null;
+  }
+  function closePanelAccessible(id, restoreFocus) {
+    var panel = $(id);
+    if (!panel || panel.hidden) return false;
+    var active = document.activeElement;
+    var hadFocus = !!(active && panel.contains(active));
+    panel.hidden = true;
+    syncPanelAria();
+    if (restoreFocus && hadFocus) {
+      var trigger = $(PANEL_TRIGGERS[id]);
+      if (trigger && !trigger.hidden) focusWhenVisible(trigger);
+    }
+    return true;
+  }
+  function setPlaylistOpen(open, restoreFocus) {
+    var pl = $('playlist'), btn = $('btnPlaylist');
+    if (!pl || !btn) return;
+    var was = pl.classList.contains('open');
+    pl.classList.toggle('open', !!open);
+    if (open) {
+      pl.removeAttribute('inert');
+      pl.setAttribute('aria-hidden', 'false');
+    } else {
+      pl.setAttribute('inert', '');
+      pl.setAttribute('aria-hidden', 'true');
+    }
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!open && restoreFocus && was) {
+      var active = document.activeElement;
+      if (active && (pl.contains(active) || active === document.body)) focusWhenVisible(btn);
+    }
+  }
+  // 右侧抽屉/浮窗的 Escape：模态打开时交给模态自己的处理，不误关背景。
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || e.defaultPrevented) return;
+    if (!$('updateMask').hidden || !$('settingsMask').hidden) return;
+    if (e.target && e.target.closest && e.target.closest('#player .artplayer-plugin-danmuku, #player .art-settings')) return;
+    var ids = ['blockPanel', 'densityPanel', 'audioPanel', 'subtitlePanel'];
+    for (var i = 0; i < ids.length; i++) closePanelAccessible(ids[i], true);
+    if ($('playlist').classList.contains('open')) setPlaylistOpen(false, true);
+  });
 
   function bindBlockPanel() {
     var panel = $('blockPanel');
@@ -2060,14 +2198,16 @@
       var opening = panel.hidden;
       closeOtherPanels(opening ? 'blockPanel' : '');
       panel.hidden = !opening;
+      syncPanelAria();
       if (opening) {
         $('blockEnabled').checked = blockState.enabled;
         $('dedupeEnabled').checked = blockState.dedupe;
         $('blockWords').value = blockState.words;
         updateBlockMeta();
+        focusWhenVisible(panelFocusTarget('blockPanel'));
       }
     });
-    $('blockClose').addEventListener('click', function () { panel.hidden = true; });
+    $('blockClose').addEventListener('click', function () { closePanelAccessible('blockPanel', true); });
     $('blockEnabled').addEventListener('change', function () {
       blockState.enabled = this.checked;
       applyBlockSettings();
@@ -2084,9 +2224,7 @@
         applyBlockSettings();
       }, 400);
     });
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') panel.hidden = true;
-    });
+    // Escape 统一由上面的浮窗键盘处理关闭并归还焦点；这里不再重复挂全局监听。
   }
   /* ------------------------------------------------------------------ *
    * 弹幕密度：限「每秒最多显示几条」，对整段弹幕逐秒等间隔抽样。
@@ -2163,6 +2301,7 @@
     var limit = densityState.limit;
     var speed = currentSpeedSeconds();
     $('densityValue').textContent = densityLabel(limit);
+    $('densityRange').setAttribute('aria-valuetext', densityLabel(limit));
     $('densityStat').textContent = limit
       ? '每秒最多 ' + limit + ' 条 · 同屏约 ' + Math.round(limit * speed) + ' 条 · 超出直接丢弃'
       : '不限：整片弹幕全部显示';
@@ -2190,7 +2329,11 @@
     var opening = panel.hidden;
     closeOtherPanels(opening ? 'densityPanel' : '');
     panel.hidden = !opening;
-    if (opening) updateDensityMeta();
+    syncPanelAria();
+    if (opening) {
+      updateDensityMeta();
+      focusWhenVisible(panelFocusTarget('densityPanel'));
+    }
   }
 
   /* 控制栏入口：直接往 Artplayer 右侧控制列插一个原生 .art-control 按钮，
@@ -2500,12 +2643,14 @@ var mpvDragTimer = null;
     btn.className = 'art-control art-control-fit';
     btn.id = 'ctlFit';
     btn.setAttribute('role', 'button');
+    btn.setAttribute('tabindex', '0');
     btn.setAttribute('data-testid', 'control.fit');
     btn.innerHTML = FIT_ICON;
     btn.addEventListener('click', function (e) {
       e.stopPropagation();   // 别让点击穿到播放器触发暂停
       cycleFitMode();
     });
+    if (typeof activateOnEnterSpace === 'function') activateOnEnterSpace(btn);
     // 挂在弹幕密度左边：两个都是"画面/弹幕观感"类开关，挨着比混进齿轮菜单里好找
     var density = $('ctlDensity');
     if (density && density.parentElement === box) box.insertBefore(btn, density);
@@ -2532,6 +2677,7 @@ var mpvDragTimer = null;
     btn.id = 'ctlStop';
     btn.title = '停止播放（关闭当前视频）';
     btn.setAttribute('role', 'button');
+    btn.setAttribute('tabindex', '0');
     btn.setAttribute('data-testid', 'control.stop');
     btn.setAttribute('aria-label', '停止播放');
     btn.innerHTML = STOP_ICON;
@@ -2539,6 +2685,7 @@ var mpvDragTimer = null;
       e.stopPropagation();   // 别让点击穿到播放器触发暂停
       if (stopPlaybackRef) stopPlaybackRef();
     });
+    if (typeof activateOnEnterSpace === 'function') activateOnEnterSpace(btn);
     // 左列最前面（播放按钮左边）：停止在播放之前，和 VLC/PotPlayer 的顺序一致；
     // 右列已经被弹幕密度、画面适配占满，再塞会挤掉全屏那些图标。
     box.insertBefore(btn, box.firstChild);
@@ -2572,6 +2719,7 @@ var mpvDragTimer = null;
     btn.id = 'ctlNext';
     btn.title = '下一集';
     btn.setAttribute('role', 'button');
+    btn.setAttribute('tabindex', '0');
     btn.setAttribute('data-testid', 'control.next');
     btn.setAttribute('aria-label', '下一集');
     btn.innerHTML = NEXT_ICON;
@@ -2580,6 +2728,7 @@ var mpvDragTimer = null;
       if (btn.classList.contains('is-disabled')) return;
       if (window.__BplayerNextEpisode) window.__BplayerNextEpisode();
     });
+    if (typeof activateOnEnterSpace === 'function') activateOnEnterSpace(btn);
     var play = box.querySelector('.art-control-playAndPause');
     if (play && play.nextSibling) box.insertBefore(btn, play.nextSibling);
     else box.appendChild(btn);
@@ -2784,7 +2933,10 @@ var mpvDragTimer = null;
     var val = $('subDelayValue');
     if (val) val.textContent = subDelayText(subDelayMs);
     var range = $('subDelay');
-    if (range) range.value = String(subDelayMs / 1000);
+    if (range) {
+      range.value = String(subDelayMs / 1000);
+      range.setAttribute('aria-valuetext', subDelayText(subDelayMs).replace('s', ' 秒'));
+    }
   }
 
   // 面板控件是 DOM 状态：打开面板 / 换片 / 重置之后必须从运行时状态刷一遍，
@@ -2796,7 +2948,9 @@ var mpvDragTimer = null;
     if (outline) outline.checked = subStyle.outline === true;
     var colors = document.querySelectorAll('#subColors .sub-color');
     for (var i = 0; i < colors.length; i++) {
-      colors[i].setAttribute('data-on', colors[i].getAttribute('data-color') === subStyle.color ? '1' : '0');
+      var on = colors[i].getAttribute('data-color') === subStyle.color;
+      colors[i].setAttribute('data-on', on ? '1' : '0');
+      colors[i].setAttribute('aria-pressed', on ? 'true' : 'false');
     }
     updateSubDelayLabel();
   }
@@ -2816,6 +2970,7 @@ var mpvDragTimer = null;
     btn.id = 'ctlDensity';
     btn.title = '弹幕密度';
     btn.setAttribute('role', 'button');
+    btn.setAttribute('tabindex', '0');
     btn.setAttribute('data-testid', 'control.density-entry');
     btn.setAttribute('aria-label', '弹幕密度');
     btn.innerHTML = DENSITY_ICON;
@@ -2823,11 +2978,13 @@ var mpvDragTimer = null;
       e.stopPropagation();   // 别让点击穿到播放器触发暂停
       toggleDensityPanel();
     });
+    if (typeof activateOnEnterSpace === 'function') activateOnEnterSpace(btn);
     box.insertBefore(btn, box.firstChild);
+    syncPanelAria();
   }
 
   function bindDensityPanel() {
-    $('densityClose').addEventListener('click', function () { $('densityPanel').hidden = true; });
+    $('densityClose').addEventListener('click', function () { closePanelAccessible('densityPanel', true); });
     // 拖动时只更新文案，松手（change）才重建队列，避免一次拖动装十几次弹幕
     $('densityRange').addEventListener('input', function () {
       var v = DENSITY_STEPS[Number(this.value)];
@@ -2836,9 +2993,7 @@ var mpvDragTimer = null;
       updateDensityLabel();
     });
     $('densityRange').addEventListener('change', function () { applyDensitySettings(); });
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') $('densityPanel').hidden = true;
-    });
+    // Escape 由浮窗统一处理（关闭 + 归还焦点）。
   }
   /* ------------------------------------------------------------------ *
    * 桌面版主流程（Tauri）
@@ -2929,16 +3084,25 @@ var mpvDragTimer = null;
 
     function renderPlaylist() {
       var ul = $('plList');
+      var focusIdx = null;
+      // 列表重建时保留键盘焦点（换集后焦点仍落在刚选中的那一集）。
+      if (document.activeElement && ul.contains(document.activeElement)) focusIdx = document.activeElement.getAttribute('data-ep-index');
       ul.innerHTML = '';
       if (!playlist.length) {
         ul.innerHTML = '<li class="pl-empty">拖入整个文件夹，或点「打开文件夹」<br/>生成剧集播放列表</li>';
       }
       playlist.forEach(function (ep, i) {
         var li = document.createElement('li');
-        li.className = 'pl-item' + (i === currentEpIndex ? ' current' : '');
+        var current = i === currentEpIndex;
+        li.className = 'pl-item' + (current ? ' current' : '');
         li.setAttribute('data-testid', 'playlist.item');
         li.setAttribute('data-ep-index', String(i));
         li.title = ep.name + (ep.danmaku ? ' · ' + ep.danmaku : ' · 无同名弹幕');
+        // 原生 li 没有操作能力：显式 role + tabindex + Enter/Space，并把「当前集」作为按钮按下态暴露给 UIA。
+        li.setAttribute('role', 'button');
+        li.setAttribute('tabindex', '0');
+        li.setAttribute('aria-pressed', current ? 'true' : 'false');
+        li.setAttribute('aria-label', ep.name + (ep.danmaku ? '，含弹幕' : '') + (current ? '，正在播放' : ''));
         var nm = document.createElement('span');
         nm.className = 'pl-name';
         nm.textContent = ep.name;
@@ -2950,10 +3114,15 @@ var mpvDragTimer = null;
           li.appendChild(bd);
         }
         li.addEventListener('click', function () { desktopLoadVideo(ep.path, null, i); });
+        if (typeof activateOnEnterSpace === 'function') activateOnEnterSpace(li);
         ul.appendChild(li);
       });
       $('plCount').textContent = playlist.length ? playlist.length + ' 集' : '';
       refreshNextControl();   // 列表/当前集变化后同步「下一集」可用性
+      if (focusIdx !== null) {
+        var restore = ul.querySelector('[data-ep-index="' + focusIdx + '"]');
+        if (restore) focusWhenVisible(restore);
+      }
     }
 
     async function loadPlaylist(dir, open) {
@@ -2967,7 +3136,10 @@ var mpvDragTimer = null;
       playlistDir = normPath(dir);
       $('plTitle').textContent = '📂 ' + scan.label;
       renderPlaylist();
-      if (open) $('playlist').classList.add('open');
+      if (open) {
+        setPlaylistOpen(true, false);
+        focusWhenVisible($('playlist').querySelector('.pl-item.current') || $('playlist').querySelector('.pl-item') || $('plClose'));
+      }
       return scan;
     }
 
@@ -3259,7 +3431,8 @@ var mpvDragTimer = null;
 
     /** mpv 切音轨：aid = null = 关闭所有音轨（mpv 写 "no"）。 */
     function switchMpvAudio(id) {
-      $('audioPanel').hidden = true;
+      // 点击音轨后浮窗会自动收起；用统一收口把焦点还给「选择音轨」触发按钮，避免掉回 BODY。
+      closePanelAccessible('audioPanel', true);
       var mpv = window.DesktopMpv;
       if (!mpv || typeof mpv.setAid !== 'function') return;
       mpv.setAid(id === null || id === undefined ? null : id);
@@ -3294,7 +3467,8 @@ var mpvDragTimer = null;
     function mountMpvSubtitle(s, silent) {
       var mpv = window.DesktopMpv;
       if (!mpv || !currentVideoPath || !s) return;
-      $('subtitlePanel').hidden = true;
+      // 选中字幕会收起浮窗；焦点回「选择字幕」，不留在被移除的轨道按钮或 BODY。
+      closePanelAccessible('subtitlePanel', true);
       if (typeof mpv.setSubVisible === 'function') mpv.setSubVisible(true);
       if (s.kind === 'mpv') {
         // 已经在 track-list 里（内嵌轨 / fuzzy 已拉起的外挂轨）：直接切 sid
@@ -3329,17 +3503,23 @@ var mpvDragTimer = null;
       var panel = $('audioPanel');
       if (!mpvAudioList.length) {
         btn.hidden = true;
-        panel.hidden = true;
+        if (!panel.hidden) { panel.hidden = true; syncPanelAria(); }
         return;
       }
       btn.hidden = false;
       var list = $('audioTrackList');
+      // 面板重建按钮时保留键盘焦点：否则选完音轨焦点掉回 body。
+      var activeInList = list.contains(document.activeElement) ? document.activeElement : null;
+      var focusKey = activeInList ? activeInList.getAttribute('data-focus-key') : null;
       list.innerHTML = '';
       $('audioTrackCount').textContent = mpvAudioList.length + ' 条';
       var sel = mpvAudioSelected();
       // 关闭所有音轨（mpv 的 aid=no）：视频照播、不出声
-      var off = document.createElement('div');
+      var off = document.createElement('button');
+      off.type = 'button';
       off.className = 'track-item' + (sel ? '' : ' current');
+      off.setAttribute('aria-pressed', sel ? 'false' : 'true');
+      off.setAttribute('data-focus-key', 'off');
       var offName = document.createElement('span');
       offName.className = 't-name';
       offName.textContent = '关闭所有音轨';
@@ -3347,10 +3527,13 @@ var mpvDragTimer = null;
       off.addEventListener('click', function () { switchMpvAudio(null); });
       list.appendChild(off);
       mpvAudioList.forEach(function (t, i) {
-        var item = document.createElement('div');
+        var item = document.createElement('button');
+        item.type = 'button';
         item.className = 'track-item' + (t.selected ? ' current' : '');
         item.setAttribute('data-testid', 'track.audio.item');
         item.setAttribute('data-track-id', String(t.id));
+        item.setAttribute('data-focus-key', String(t.id));
+        item.setAttribute('aria-pressed', t.selected ? 'true' : 'false');
         var main = document.createElement('span');
         main.className = 't-name';
         main.textContent = (t.title || t.lang || ('音轨' + (i + 1))) + (t.default ? '（默认）' : '');
@@ -3362,6 +3545,11 @@ var mpvDragTimer = null;
         item.addEventListener('click', function () { switchMpvAudio(t.id); });
         list.appendChild(item);
       });
+      if (focusKey !== null && !panel.hidden) {
+        var restore = list.querySelector('[data-focus-key="' + focusKey + '"]');
+        if (restore) focusWhenVisible(restore);
+      }
+      syncPanelAria();
     }
 
     function refreshSubtitleMenu() {
@@ -3369,15 +3557,20 @@ var mpvDragTimer = null;
       var panel = $('subtitlePanel');
       if (!subItems.length) {
         btn.hidden = true;
-        panel.hidden = true;
+        if (!panel.hidden) { panel.hidden = true; syncPanelAria(); }
         return;
       }
       btn.hidden = false;
-      $('subtitleCount').textContent = subItems.length + ' 项';
       var list = $('subtitleList');
+      var activeInList = list.contains(document.activeElement) ? document.activeElement : null;
+      var focusKey = activeInList ? activeInList.getAttribute('data-focus-key') : null;
+      $('subtitleCount').textContent = subItems.length + ' 项';
       list.innerHTML = '';
-      var off = document.createElement('div');
+      var off = document.createElement('button');
+      off.type = 'button';
       off.className = 'track-item' + (mountedSubId === '' ? ' current' : '');
+      off.setAttribute('aria-pressed', mountedSubId === '' ? 'true' : 'false');
+      off.setAttribute('data-focus-key', 'off');
       var offName = document.createElement('span');
       offName.className = 't-name';
       offName.textContent = '关闭字幕';
@@ -3385,10 +3578,14 @@ var mpvDragTimer = null;
       off.addEventListener('click', unmountSubtitle);
       list.appendChild(off);
       subItems.forEach(function (s) {
-        var item = document.createElement('div');
+        var key = s.sid != null ? String(s.sid) : String(s.id);
+        var item = document.createElement('button');
+        item.type = 'button';
         item.className = 'track-item' + (mountedSubId === s.id ? ' current' : '');
+        item.setAttribute('aria-pressed', mountedSubId === s.id ? 'true' : 'false');
         item.setAttribute('data-testid', 'track.subtitle.item');
-        item.setAttribute('data-track-id', s.sid != null ? String(s.sid) : String(s.id));
+        item.setAttribute('data-track-id', key);
+        item.setAttribute('data-focus-key', key);
         var main = document.createElement('span');
         main.className = 't-name';
         main.textContent = s.name;
@@ -3413,6 +3610,11 @@ var mpvDragTimer = null;
         });
         list.appendChild(item);
       });
+      if (focusKey !== null && !panel.hidden) {
+        var restore = list.querySelector('[data-focus-key="' + focusKey + '"]');
+        if (restore) focusWhenVisible(restore);
+      }
+      syncPanelAria();
     }
 
     // 拖入的字幕文件：登记进菜单（同一路径只登记一次），返回菜单条目供立即挂载。
@@ -3437,10 +3639,10 @@ var mpvDragTimer = null;
     }
 
     /** 关闭字幕：mpv 写 sid=no（前端传 null），并把 sub-visibility 恢复可见。 */
-    function unmountSubtitle() {
+    function unmountSubtitle(fromStop) {
       mountedSubId = '';
       subtitleAutoSuppressed = true;  // 用户主动关的，别再被自动挂载顶回来
-      $('subtitlePanel').hidden = true;
+      closePanelAccessible('subtitlePanel', !fromStop);
       var mpv = window.DesktopMpv;
       if (mpv && typeof mpv.setSid === 'function') mpv.setSid(null);
       if (mpv && typeof mpv.setSubVisible === 'function') mpv.setSubVisible(true);
@@ -3571,11 +3773,12 @@ var mpvDragTimer = null;
       resumeBarItem = null;
       // 4) 卸播放资源
       try { art.pause(); } catch (e) { }
-      unmountSubtitle();
+      if (playerA11y && playerA11y.closePopups) playerA11y.closePopups();
+      unmountSubtitle(true);
       // 5) 清界面
       clearDanmaku();
       closeOtherPanels('');
-      $('playlist').classList.remove('open');
+      setPlaylistOpen(false, false);
       hideToast();
       $('infobar').hidden = true;
       chipVideo.textContent = '未加载视频';
@@ -4166,20 +4369,97 @@ var mpvDragTimer = null;
         toast('读取文件夹失败：' + clipName(String(e), 40), 8000);
       }
     });
-    $('btnPlaylist').addEventListener('click', function () { $('playlist').classList.toggle('open'); });
+    $('btnPlaylist').addEventListener('click', function () {
+      if ($('playlist').classList.contains('open')) {
+        setPlaylistOpen(false, true);
+      } else {
+        setPlaylistOpen(true, false);
+        focusWhenVisible($('playlist').querySelector('.pl-item.current') || $('playlist').querySelector('.pl-item') || $('plClose'));
+      }
+    });
 
-  // ---- 设置页 ----
+  // ---- 设置页与更新弹窗：真正的模态（背景 inert、焦点进入/循环/Esc 关闭/归还触发者） ----
+  var settingsOpener = null;
+  var updateOpener = null;
+
+  function syncModalInert() {
+    var main = $('appMain');
+    var sm = $('settingsMask'), um = $('updateMask');
+    if (!main || !sm || !um) return;
+    var updateOpen = !um.hidden;
+    var settingsOpen = !sm.hidden;
+    if (updateOpen || settingsOpen) main.setAttribute('inert', '');
+    else main.removeAttribute('inert');
+    // 更新弹窗叠在设置模态之上时，让下层设置也不可聚焦/不可被 UIA 操作。
+    if (updateOpen && settingsOpen) sm.setAttribute('inert', '');
+    else sm.removeAttribute('inert');
+  }
+  function topModalDialog() {
+    if (!$('updateMask').hidden) return $('updateMask').querySelector('.update-modal');
+    if (!$('settingsMask').hidden) return $('settingsDialog');
+    return null;
+  }
+  function modalFocusables(dialog) {
+    if (!dialog) return [];
+    var q = dialog.querySelectorAll('button, [href], input, select, textarea, [tabindex]');
+    var out = [];
+    for (var i = 0; i < q.length; i++) {
+      var el = q[i];
+      if (el.disabled || el.hidden) continue;
+      if (el.getAttribute('tabindex') === '-1') continue;
+      if (el.type === 'hidden') continue;
+      if (el.closest('[hidden]') || el.closest('[inert]')) continue;
+      if (el.offsetParent === null) continue;
+      out.push(el);
+    }
+    return out;
+  }
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Tab') return;
+    var dialog = topModalDialog();
+    if (!dialog) return;
+    var f = modalFocusables(dialog);
+    if (!f.length) { ev.preventDefault(); focusWhenVisible(dialog); return; }
+    var first = f[0], last = f[f.length - 1];
+    var active = document.activeElement;
+    var inside = dialog.contains(active);
+    if (ev.shiftKey) {
+      if (!inside || active === first) { ev.preventDefault(); focusWhenVisible(last); }
+    } else if (!inside || active === last) {
+      ev.preventDefault(); focusWhenVisible(first);
+    }
+  });
+
   function openSettings() {
+    if (!$('settingsMask').hidden) return;
+    settingsOpener = document.activeElement && document.activeElement !== document.body ? document.activeElement : $('btnSettings');
     hideToast(); // 设置页是模态，压在它上面的提示先收掉，免得挡住内容
     closeOtherPanels(''); // 右侧浮窗也收掉，别从模态后面露出来
     $('settingsMask').hidden = false;
+    $('btnSettings').setAttribute('aria-expanded', 'true');
+    var aus = $('autostartStatus');
+    if (aus) { aus.hidden = true; aus.textContent = ''; aus.classList.remove('error'); }
+    var live = $('settingsLive');
+    if (live) live.textContent = '';
     refreshUpdaterUi();
+    syncModalInert();
+    focusWhenVisible($('settingsClose'));
     invoke('get_autostart').then(function (on) {
       $('optAutostart').checked = !!on;
     }).catch(function () { $('optAutostart').checked = false; });
   }
 
-  function closeSettings() { $('settingsMask').hidden = true; }
+  function closeSettings() {
+    if ($('settingsMask').hidden) return;
+    $('settingsMask').hidden = true;
+    $('btnSettings').setAttribute('aria-expanded', 'false');
+    syncModalInert();
+    var op = settingsOpener;
+    settingsOpener = null;
+    if (!$('updateMask').hidden) return; // 更新弹窗仍在上层，焦点留给它
+    if (op && op.isConnected && !op.closest('[inert]') && op.offsetParent !== null) focusWhenVisible(op);
+    else focusWhenVisible($('btnSettings'));
+  }
 
   $('btnSettings').addEventListener('click', openSettings);
   $('settingsClose').addEventListener('click', closeSettings);
@@ -4188,18 +4468,24 @@ var mpvDragTimer = null;
   });
   document.addEventListener('keydown', function (ev) {
     if (ev.key !== 'Escape') return;
+    if (ev.defaultPrevented) return;
     if (!$('updateMask').hidden) { closeUpdateDialog(); return; }
     if (!$('settingsMask').hidden) closeSettings();
   });
 
   $('optAutostart').addEventListener('change', function () {
     var want = this.checked;
+    var aus = $('autostartStatus');
     invoke('set_autostart', { enable: want }).then(function (actual) {
       $('optAutostart').checked = !!actual;
-      toast(actual ? '已设置开机自动启动' : '已取消开机自动启动');
+      var msg = actual ? '已设置开机自动启动' : '已取消开机自动启动';
+      if (aus) { aus.hidden = false; aus.classList.remove('error'); aus.textContent = msg; }
+      toast(msg);
     }).catch(function (e) {
       $('optAutostart').checked = !want;
-      toast('设置开机自启动失败：' + e, 6000);
+      var errMsg = '设置开机自启动失败：' + e;
+      if (aus) { aus.hidden = false; aus.classList.add('error'); aus.textContent = errMsg; }
+      toast(errMsg, 6000);
     });
   });
 
@@ -4324,13 +4610,21 @@ var mpvDragTimer = null;
 
   function renderUpdaterProgress(boxId, barId, textId, bytesId) {
     var show = updater.phase === 'downloading' || updater.phase === 'verifying';
-    $(boxId).hidden = !show;
-    if (!show) return;
-    var p = updater.progress || {};
-    var pct = updater.phase === 'verifying' ? 100 : updatePercent(p.downloaded, p.total);
+    var box = $(boxId);
+    box.hidden = !show;
+    if (!show) {
+      box.setAttribute('aria-valuenow', '0');
+      box.removeAttribute('aria-valuetext');
+      return;
+    }
+    var pct = updater.phase === 'verifying' ? 100 : updatePercent(updater.progress.downloaded, updater.progress.total);
     $(barId).style.width = pct + '%';
-    $(textId).textContent = updaterProgressText();
-    $(bytesId).textContent = updaterProgressBytes();
+    var ptext = updaterProgressText();
+    var pbytes = updaterProgressBytes();
+    $(textId).textContent = ptext;
+    $(bytesId).textContent = pbytes;
+    box.setAttribute('aria-valuenow', String(pct));
+    box.setAttribute('aria-valuetext', (ptext || ('已下载 ' + pct + '%')) + (pbytes ? '，' + pbytes : ''));
   }
 
   function refreshUpdaterUi() {
@@ -4371,6 +4665,7 @@ var mpvDragTimer = null;
     var mask = $('updateMask');
     if (!updater.dialogOpen || !u) {
       mask.hidden = true;
+      syncModalInert();
       return;
     }
     mask.hidden = false;
@@ -4395,10 +4690,14 @@ var mpvDragTimer = null;
     $('updateSkip').disabled = busy;
     $('updateLater').disabled = busy;
     $('updateClose').disabled = busy;
+    syncModalInert();
   }
 
   function openUpdateDialog() {
     if (!updater.update) return;
+    if (updater.dialogOpen) return;
+    var a = document.activeElement;
+    updateOpener = a && a !== document.body && a.isConnected && a.offsetParent !== null && !a.closest('#appMain') ? a : $('btnSettings');
     updater.dialogOpen = true;
     updater.error = '';
     updater.errorKind = '';
@@ -4406,10 +4705,25 @@ var mpvDragTimer = null;
     try { $('updateNow').focus(); } catch (e) { }
   }
 
+  function restoreAfterUpdateDialog() {
+    var op = updateOpener;
+    updateOpener = null;
+    if (!$('settingsMask').hidden) {
+      // 从设置上层关闭：回到设置模态里最近可用的控件。
+      var inSettings = settingsOpener && op && $('settingsDialog').contains(op) ? op : $('settingsClose');
+      focusWhenVisible(inSettings || $('settingsClose'));
+      return;
+    }
+    if (op && op.isConnected && !op.closest('[inert]') && op.offsetParent !== null) focusWhenVisible(op);
+    else focusWhenVisible($('btnSettings'));
+  }
+
   function closeUpdateDialog() {
     if (updaterBusy()) return;
+    if (!updater.dialogOpen) return;
     updater.dialogOpen = false;
     refreshUpdaterUi();
+    restoreAfterUpdateDialog();
   }
 
   function toggleSkipVersion(fromDialog) {
@@ -4426,6 +4740,7 @@ var mpvDragTimer = null;
       toast('已跳过 v' + v + '，启动时不再提示');
     }
     refreshUpdaterUi();
+    if (fromDialog) restoreAfterUpdateDialog();
   }
 
   function checkForUpdate(manual) {
@@ -4540,7 +4855,10 @@ var mpvDragTimer = null;
   $('optAutoUpdate').addEventListener('change', function () {
     updatePrefs.autoCheck = this.checked === true;
     saveUpdatePrefs(updatePrefs, localStorage);
-    toast(updatePrefs.autoCheck ? '已开启启动时自动检查更新' : '已关闭启动时自动检查更新');
+    var autoMsg = updatePrefs.autoCheck ? '已开启启动时自动检查更新' : '已关闭启动时自动检查更新';
+    var live = $('settingsLive');
+    if (live) live.textContent = autoMsg;
+    toast(autoMsg);
   });
   $('updCheck').addEventListener('click', function () { checkForUpdate(true); });
   $('updInstall').addEventListener('click', startUpdateFlow);
@@ -4552,41 +4870,36 @@ var mpvDragTimer = null;
   $('updateMask').addEventListener('click', function (ev) {
     if (ev.target === $('updateMask')) closeUpdateDialog();
   });
-  $('updateMask').addEventListener('keydown', function (ev) {
-    if (ev.key !== 'Tab') return;
-    var all = $('updateMask').querySelectorAll('button');
-    var focusable = [];
-    for (var i = 0; i < all.length; i++) {
-      if (!all[i].disabled && all[i].offsetParent !== null) focusable.push(all[i]);
-    }
-    if (!focusable.length) return;
-    var first = focusable[0], last = focusable[focusable.length - 1];
-    if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
-    else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
-  });
+  // Shift+Tab / Tab 焦点循环由全局模态 manager（topModalDialog + document keydown）统一处理。
   $('updateOpenReleases').addEventListener('click', function () {
     invoke('updater_open_releases').catch(function (e) {
       toast('打开发布页失败：' + clipName(String(e), 60), 6000);
     });
   });
 
-    $('plClose').addEventListener('click', function () { $('playlist').classList.remove('open'); });
+    $('plClose').addEventListener('click', function () { setPlaylistOpen(false, true); });
     $('btnAudioEntry').addEventListener('click', function () {
       var panel = $('audioPanel');
       var opening = panel.hidden;
       closeOtherPanels(opening ? 'audioPanel' : '');
       panel.hidden = !opening;
+      syncPanelAria();
+      if (opening) focusWhenVisible(panelFocusTarget('audioPanel'));
     });
-    $('audioClose').addEventListener('click', function () { $('audioPanel').hidden = true; });
+    $('audioClose').addEventListener('click', function () { closePanelAccessible('audioPanel', true); });
     $('btnSubtitleEntry').addEventListener('click', function () {
       var panel = $('subtitlePanel');
       var opening = panel.hidden;
       closeOtherPanels(opening ? 'subtitlePanel' : '');
       panel.hidden = !opening;
+      syncPanelAria();
       // 样式区控件是 DOM 状态：打开面板时从运行时状态刷一遍（换片/重置后可能已经变了）
-      if (opening) refreshSubStyleControls();
+      if (opening) {
+        refreshSubStyleControls();
+        focusWhenVisible(panelFocusTarget('subtitlePanel'));
+      }
     });
-    $('subtitleClose').addEventListener('click', function () { $('subtitlePanel').hidden = true; });
+    $('subtitleClose').addEventListener('click', function () { closePanelAccessible('subtitlePanel', true); });
 
     // ---- 字幕样式 / 延时面板 ----
     // 改字号/颜色/描边/延时都只是把值下发成 mpv 的 sub-* 属性（毫秒级，不重建任何东西）。
@@ -4803,6 +5116,634 @@ var mpvDragTimer = null;
     }
 
     renderPlaylist();
+  }
+
+  /* ================= Windows UIA / 键盘无障碍适配层（Artplayer + 弹幕插件） =================
+   * vendor 目录保持原样：这里给厂商生成的 DOM 补语义/键盘/原生 range，不改视觉绘制。
+   * 所有动作仍触发厂商原有 click 或公开 API（p.config / art.*），与鼠标共用同一条命令。 */
+  var playerA11y = null;
+  var DM_MARGIN_STEPS = [
+    { name: '1/4', value: [10, '75%'] },
+    { name: '半屏', value: [10, '50%'] },
+    { name: '3/4', value: [10, '25%'] },
+    { name: '满屏', value: [10, 10] }
+  ];
+  var DM_COLOR_NAMES = {
+    '#FE0302': '红色', '#FF7204': '橙色', '#FFAA02': '浅橙色', '#FFD302': '金黄色', '#FFFF00': '黄色',
+    '#A0EE00': '黄绿色', '#00CD00': '绿色', '#019899': '青色', '#4266BE': '蓝色', '#89D5FF': '浅蓝色',
+    '#CC0273': '玫红色', '#222222': '深灰色', '#9B9B9B': '灰色', '#FFFFFF': '白色'
+  };
+  function playerQuery(sel) { return document.querySelector('#player ' + sel); }
+  function pressElement(el) {
+    if (!el) return;
+    if (typeof el.click === 'function') { el.click(); return; }
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+  }
+  function activateOnPress(el) {
+    if (!el || el._a11yPressBound) return;
+    el._a11yPressBound = true;
+    el.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+        e.preventDefault();
+        e.stopPropagation();
+        pressElement(el);
+      }
+    });
+  }
+  function stopBubbleEvents(el) {
+    ['pointerdown', 'pointermove', 'pointerup', 'mousedown', 'mousemove', 'mouseup', 'click', 'touchstart', 'touchmove', 'touchend'].forEach(function (t) {
+      el.addEventListener(t, function (e) { e.stopPropagation(); });
+    });
+  }
+
+  // ---- 原生 range：播放进度 ----
+  function ensureProgressRange() {
+    var wrap = playerQuery('.art-control-progress');
+    if (!wrap || !art) return null;
+    var inp = wrap.querySelector('.a11y-progress-range');
+    if (!inp) {
+      inp = document.createElement('input');
+      inp.type = 'range';
+      inp.className = 'a11y-range a11y-progress-range';
+      inp.setAttribute('aria-label', '播放进度');
+      inp.min = '0'; inp.max = '100'; inp.step = '0.1'; inp.value = '0';
+      stopBubbleEvents(inp);
+      inp.addEventListener('input', function () {
+        var d = Number(art && art.duration);
+        var v = Number(inp.value);
+        if (!(d > 0) || !isFinite(d) || !isFinite(v)) return;
+        v = Math.max(0, Math.min(d, v));
+        try { art.currentTime = v; } catch (e) { }
+        syncProgressRange();
+      });
+      inp.addEventListener('change', function () { syncProgressRange(); });
+      for (var i = 0; i < wrap.children.length; i++) wrap.children[i].setAttribute('aria-hidden', 'true');
+      wrap.appendChild(inp);
+      // 厂商的进度 div 本身有点击监听，会暴露成匿名 Group/Invoke；容器语义设为无，只留真正的原生 Slider。
+      wrap.setAttribute('role', 'none');
+    }
+    return inp;
+  }
+  function syncProgressRange() {
+    if (!art) return;
+    var inp = playerQuery('.a11y-progress-range');
+    if (!inp) return;
+    var d = Number(art.duration);
+    var hasDur = isFinite(d) && d > 0;
+    var t = Number(art.currentTime);
+    if (!isFinite(t) || t < 0) t = 0;
+    if (hasDur) {
+      if (t > d) t = d;
+      inp.step = '0.1';
+      inp.max = String(d);
+      inp.value = String(Math.round(t * 10) / 10);
+    } else {
+      inp.step = '1'; inp.max = '100'; inp.value = '0';
+    }
+    inp.setAttribute('aria-valuetext', fmtDuration(t) + ' / ' + (hasDur ? fmtDuration(d) : '—'));
+    inp.disabled = !hasDur;
+  }
+
+  // ---- 原生 range：音量 ----
+  function ensureVolumeRange() {
+    var slider = playerQuery('.art-volume-slider');
+    if (!slider || !art) return null;
+    var inp = slider.querySelector('.a11y-volume-range');
+    if (!inp) {
+      inp = document.createElement('input');
+      inp.type = 'range';
+      inp.className = 'a11y-range a11y-volume-range';
+      inp.setAttribute('aria-label', '音量');
+      inp.min = '0'; inp.max = '100'; inp.step = '1'; inp.value = '50';
+      inp.style.writingMode = 'vertical-lr';
+      inp.style.direction = 'rtl';
+      stopBubbleEvents(inp);
+      inp.addEventListener('input', function () {
+        var v = Number(inp.value);
+        if (!isFinite(v)) return;
+        v = Math.max(0, Math.min(100, v));
+        try {
+          if (v > 0 && art.muted) art.muted = false;
+          art.volume = v / 100;
+          if (v === 0) art.muted = true;
+        } catch (e) { }
+        syncVolumeRange();
+      });
+      var old = slider.querySelectorAll(':scope > :not(.a11y-volume-range)');
+      for (var i = 0; i < old.length; i++) old[i].setAttribute('aria-hidden', 'true');
+      slider.appendChild(inp);
+      slider.setAttribute('role', 'none');
+    }
+    return inp;
+  }
+  function syncVolumeRange() {
+    if (!art) return;
+    var wrap = playerQuery('.art-control-volume');
+    var panel = playerQuery('.art-volume-panel');
+    if (!wrap || !panel) return;
+    var active = wrap.contains(document.activeElement) || wrap.matches(':hover');
+    if (active) {
+      panel.removeAttribute('inert');
+      panel.removeAttribute('aria-hidden');
+    } else {
+      panel.setAttribute('inert', '');
+      panel.setAttribute('aria-hidden', 'true');
+    }
+    var inp = wrap.querySelector('.a11y-volume-range');
+    if (!inp) return;
+    var vol = Math.max(0, Math.min(1, Number(art.volume) || 0));
+    var v = Math.round(vol * 100);
+    var muted = !!art.muted;
+    inp.value = String(v);
+    inp.setAttribute('aria-valuetext', v + '%' + (muted || v === 0 ? '，静音' : ''));
+  }
+  function installVolumeA11y() {
+    var wrap = playerQuery('.art-control-volume');
+    if (!wrap) return;
+    ensureVolumeRange();
+    var on = wrap.querySelector('.art-icon-volume');
+    var off = wrap.querySelector('.art-icon-volumeClose');
+    [on, off].forEach(function (ic, i) {
+      if (!ic) return;
+      ic.setAttribute('role', 'button');
+      ic.setAttribute('tabindex', '0');
+      ic.setAttribute('aria-label', i === 0 ? '静音' : '取消静音');
+      var svg = ic.querySelector('svg');
+      if (svg) svg.setAttribute('aria-hidden', 'true');
+      activateOnPress(ic);
+    });
+    if (!wrap._a11yVolBound) {
+      wrap._a11yVolBound = true;
+      wrap.addEventListener('mouseenter', syncVolumeRange);
+      wrap.addEventListener('mouseleave', function () { setTimeout(syncVolumeRange, 0); });
+      wrap.addEventListener('focusin', syncVolumeRange);
+      wrap.addEventListener('focusout', function () { setTimeout(syncVolumeRange, 0); });
+    }
+    syncVolumeRange();
+  }
+
+  // ---- Artplayer 齿轮设置菜单：menu / menuitem / menuitemradio + 方向键/Esc/焦点归还 ----
+  function decoratePlayerSettingItem(el, items, idx) {
+    var isBack = el.classList.contains('art-setting-item-back');
+    var leftText = ((el.querySelector('.art-setting-item-left-text') || {}).textContent || '').replace(/\s+/g, ' ').trim();
+    var tipEl = el.querySelector('.art-setting-item-right-tooltip');
+    var tipText = (tipEl ? tipEl.textContent : '').replace(/\s+/g, ' ').trim();
+    var hasSub = !!el.querySelector('.art-setting-item-right-icon .art-icon-arrowRight');
+    var role, label;
+    if (isBack) { role = 'menuitem'; label = '返回上一级设置'; }
+    else if (hasSub) { role = 'menuitem'; label = leftText + (tipText ? '，当前 ' + tipText : ''); }
+    else {
+      role = 'menuitemradio';
+      label = leftText;
+      el.setAttribute('aria-checked', el.classList.contains('art-current') ? 'true' : 'false');
+    }
+    el.setAttribute('role', role);
+    el.setAttribute('aria-label', label);
+    if (hasSub && !isBack) el.setAttribute('aria-haspopup', 'menu');
+    el.setAttribute('tabindex', idx === 0 ? '0' : '-1');
+    el._a11ySettingItem = true;
+  }
+  function visibleSettingItems(settings) {
+    var panel = settings.querySelector('.art-setting-panel.art-current') || settings;
+    return Array.prototype.slice.call(panel.querySelectorAll('.art-setting-item')).filter(function (el) { return el.offsetParent !== null; });
+  }
+  function focusSettingItem(items, which) {
+    if (!items || !items.length) return;
+    var target = typeof which === 'number' ? items[Math.max(0, Math.min(items.length - 1, which))] : which;
+    items.forEach(function (el) { el.setAttribute('tabindex', el === target ? '0' : '-1'); });
+    focusWhenVisible(target);
+  }
+  function syncPlayerSettingsMenu(focusMode) {
+    if (!playerA11y || !art || !art.setting) return;
+    var settings = playerQuery('.art-settings');
+    var gear = playerQuery('.art-control-setting');
+    if (!settings || !gear) return;
+    var open = getComputedStyle(settings).display !== 'none';
+    gear.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!open) {
+      settings.setAttribute('inert', '');
+      settings.setAttribute('aria-hidden', 'true');
+      return;
+    }
+    settings.removeAttribute('inert');
+    settings.removeAttribute('aria-hidden');
+    settings.setAttribute('role', 'menu');
+    settings.setAttribute('aria-label', '播放器设置');
+    var items = visibleSettingItems(settings);
+    items.forEach(function (el, idx) { decoratePlayerSettingItem(el, items, idx); });
+    if (focusMode) {
+      var active = document.activeElement;
+      var leaf = items.filter(function (el) { return el.getAttribute('role') === 'menuitemradio'; });
+      if (focusMode === 'first-leaf' && leaf.length) focusSettingItem(items, leaf[0]);
+      else if (!settings.contains(active)) focusSettingItem(items, items[0]);
+    }
+  }
+  function closePlayerSettingsMenu(restore) {
+    if (!art || !art.setting) return false;
+    var settings = playerQuery('.art-settings');
+    if (!settings || getComputedStyle(settings).display === 'none') return false;
+    try { art.setting.show = false; art.setting.render(); } catch (e) { }
+    syncPlayerSettingsMenu(false);
+    if (restore) { var gear = playerQuery('.art-control-setting'); if (gear) focusWhenVisible(gear); }
+    return true;
+  }
+  function installArtplayerBuiltins() {
+    var root = playerQuery('.art-video-player');
+    if (!root) return;
+    root.setAttribute('role', 'group');
+    root.setAttribute('aria-label', '视频播放器');
+    var mask = playerQuery('.art-mask');
+    if (mask) mask.setAttribute('aria-hidden', 'true');
+    var video = playerQuery('video.art-video');
+    if (video) video.setAttribute('aria-hidden', 'true');
+
+    // 播放 / 暂停：厂商把 click 分别挂在两个图标上，图标本身就是真实按钮。
+    [['.art-control-playAndPause .art-icon-play', '播放'], ['.art-control-playAndPause .art-icon-pause', '暂停']].forEach(function (pair) {
+      var ic = playerQuery(pair[0]);
+      if (!ic) return;
+      ic.setAttribute('role', 'button');
+      ic.setAttribute('tabindex', '0');
+      ic.setAttribute('aria-label', pair[1]);
+      var svg = ic.querySelector('svg'); if (svg) svg.setAttribute('aria-hidden', 'true');
+      activateOnPress(ic);
+    });
+
+    // 窗口全屏 / 原生全屏：名称随实际状态变化（action name），仍用厂商 click。
+    var webFs = playerQuery('.art-control-fullscreenWeb');
+    if (webFs) {
+      webFs.setAttribute('role', 'button'); webFs.setAttribute('tabindex', '0');
+      webFs.setAttribute('aria-label', art.fullscreenWeb ? '退出窗口全屏' : '窗口全屏');
+      activateOnPress(webFs);
+    }
+    var fs = playerQuery('.art-control-fullscreen');
+    if (fs) {
+      fs.setAttribute('role', 'button'); fs.setAttribute('tabindex', '0');
+      fs.setAttribute('aria-label', art.fullscreen ? '退出全屏' : '全屏');
+      activateOnPress(fs);
+    }
+
+    // 齿轮：厂商 click 负责开关；我们只同步展开态、把焦点送进菜单并支持键盘操作。
+    var gear = playerQuery('.art-control-setting');
+    var settings = playerQuery('.art-settings');
+    if (gear && settings) {
+      gear.setAttribute('role', 'button');
+      gear.setAttribute('tabindex', '0');
+      gear.setAttribute('aria-label', '播放器设置');
+      gear.setAttribute('aria-haspopup', 'menu');
+      gear.setAttribute('aria-expanded', 'false');
+      activateOnPress(gear);
+      gear.addEventListener('click', function () { setTimeout(function () { syncPlayerSettingsMenu('first'); }, 0); });
+      if (!settings._a11yBound) {
+        settings._a11yBound = true;
+        settings.addEventListener('keydown', function (e) {
+          var items = visibleSettingItems(settings);
+          if (!items.length) return;
+          var idx = items.indexOf(document.activeElement);
+          if (e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); focusSettingItem(items, idx < 0 ? 0 : (idx + 1) % items.length); }
+          else if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); focusSettingItem(items, idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length); }
+          else if (e.key === 'Home') { e.preventDefault(); e.stopPropagation(); focusSettingItem(items, 0); }
+          else if (e.key === 'End') { e.preventDefault(); e.stopPropagation(); focusSettingItem(items, items.length - 1); }
+          else if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); e.stopPropagation(); pressElement(items[idx < 0 ? 0 : idx]); setTimeout(function () { syncPlayerSettingsMenu('first-leaf'); }, 0); }
+          else if (e.key === 'ArrowRight' && items[idx] && items[idx].getAttribute('aria-haspopup') === 'menu') { e.preventDefault(); e.stopPropagation(); pressElement(items[idx]); setTimeout(function () { syncPlayerSettingsMenu('first-leaf'); }, 0); }
+          else if (e.key === 'ArrowLeft' || e.key === 'Escape') {
+            e.preventDefault(); e.stopPropagation();
+            var back = items.find(function (el) { return el.classList.contains('art-setting-item-back'); });
+            if (back && e.key === 'ArrowLeft') { pressElement(back); setTimeout(function () { syncPlayerSettingsMenu('first'); }, 0); }
+            else if (e.key === 'Escape') closePlayerSettingsMenu(true);
+          }
+        });
+        settings.addEventListener('click', function (e) {
+          if (e.target && e.target.closest && e.target.closest('.art-setting-item')) setTimeout(function () { syncPlayerSettingsMenu('first-leaf'); }, 0);
+        });
+      }
+      if (!playerA11y.settingsObserver) {
+        playerA11y.settingsObserver = new MutationObserver(function () { setTimeout(function () { syncPlayerSettingsMenu(false); }, 0); });
+        playerA11y.settingsObserver.observe(settings, { attributes: true, attributeFilter: ['style', 'class'], childList: true, subtree: true });
+      }
+    }
+    syncPlayerSettingsMenu(false);
+  }
+
+  // ---- 弹幕插件：可见控件 + 弹窗外 inert + 原生滑块 + 选择状态 ----
+  function dmClamp(v, lo, hi) { v = Number(v); if (!isFinite(v)) v = lo; return Math.max(lo, Math.min(hi, v)); }
+  function dmCurrentSliderValue(key, opt) {
+    if (key === 'opacity') return Math.round(100 * dmClamp(opt.opacity, 0, 1));
+    if (key === 'fontSize') return Math.round(dmClamp(opt.fontSize, 12, 120));
+    if (key === 'speed') {
+      var best = 0, dist = Infinity;
+      for (var i = 0; i < SPEED_STEPS.length; i++) { var df = Math.abs(SPEED_STEPS[i].value - Number(opt.speed)); if (df < dist) { dist = df; best = i; } }
+      return best;
+    }
+    if (key === 'margin') {
+      for (var j = 0; j < DM_MARGIN_STEPS.length; j++) {
+        var v = DM_MARGIN_STEPS[j].value;
+        if (opt.margin && opt.margin[0] === v[0] && opt.margin[1] === v[1]) return j;
+      }
+      return 0;
+    }
+    if (key === 'outline') return Math.round(100 * dmClamp(opt.outlineStrength, 0.5, 1));
+    return 0;
+  }
+  function dmApplySlider(key, n, p) {
+    if (key === 'opacity') { p.config({ opacity: n / 100 }); }
+    else if (key === 'fontSize') { if (n !== p.option.fontSize) p.config({ fontSize: n }); }
+    else if (key === 'speed') { var st = SPEED_STEPS[n]; if (st) p.config({ speed: st.value }); }
+    else if (key === 'margin') { var ms = DM_MARGIN_STEPS[n]; if (ms) p.config({ margin: ms.value.slice() }); }
+    else if (key === 'outline') { p.config({ outlineStrength: n / 100 }); }
+  }
+  function ensureDmRange(p, key, label) {
+    var holder = playerQuery('.apd-config-' + key + ' .apd-slider');
+    if (!holder) return null;
+    var inp = holder.querySelector('.a11y-dm-range');
+    if (!inp) {
+      inp = document.createElement('input');
+      inp.type = 'range'; inp.className = 'a11y-range a11y-dm-range';
+      inp.step = '1';
+      if (key === 'opacity') { inp.min = '0'; inp.max = '100'; }
+      else if (key === 'fontSize') { inp.min = '12'; inp.max = '120'; }
+      else if (key === 'speed') { inp.min = '0'; inp.max = String(SPEED_STEPS.length - 1); }
+      else if (key === 'margin') { inp.min = '0'; inp.max = String(DM_MARGIN_STEPS.length - 1); }
+      else if (key === 'outline') { inp.min = '50'; inp.max = '100'; }
+      inp.setAttribute('aria-label', label);
+      stopBubbleEvents(inp);
+      inp.addEventListener('input', function () {
+        var n = Number(inp.value);
+        if (!isFinite(n)) return;
+        n = Math.round(n);
+        inp.setAttribute('aria-valuetext', dmValueText(p, key, n));
+        try { dmApplySlider(key, n, p); } catch (e) { }
+      });
+      holder.appendChild(inp);
+      holder.setAttribute('role', 'none');
+    }
+    return inp;
+  }
+  function dmValueText(p, key, n) {
+    if (key === 'opacity') return n + '%';
+    if (key === 'fontSize') return n + ' 像素';
+    if (key === 'speed') return (SPEED_STEPS[n] ? SPEED_STEPS[n].name : String(n)) + (SPEED_STEPS[n] ? '，' + SPEED_STEPS[n].value + ' 秒通过' : '');
+    if (key === 'margin') return (DM_MARGIN_STEPS[n] ? DM_MARGIN_STEPS[n].name : String(n)) + (n === 0 ? ' 屏' : '');
+    if (key === 'outline') return n + '%';
+    return String(n);
+  }
+  function syncDanmakuPopoverState() {
+    if (!playerA11y || !playerA11y.dm) return;
+    var dm = playerA11y.dm;
+    [['config', '.apd-config', '.apd-config-icon', '.apd-config-panel'], ['style', '.apd-style', '.apd-style-icon', '.apd-style-panel']].forEach(function (row) {
+      var kind = row[0];
+      var wrap = playerQuery(row[1]), icon = playerQuery(row[2]), panel = playerQuery(row[3]);
+      if (!wrap || !icon || !panel) return;
+      var shown = !!dm[kind + 'Pinned'] || !!dm[kind + 'Hover'];
+      wrap.classList.toggle('a11y-open', !!dm[kind + 'Pinned']);
+      icon.setAttribute('aria-expanded', shown ? 'true' : 'false');
+      if (shown) { panel.removeAttribute('inert'); panel.removeAttribute('aria-hidden'); }
+      else { panel.setAttribute('inert', ''); panel.setAttribute('aria-hidden', 'true'); }
+    });
+  }
+  function closeDanmakuPopovers(restore) {
+    if (!playerA11y || !playerA11y.dm) return false;
+    var dm = playerA11y.dm;
+    var was = dm.configPinned || dm.stylePinned || dm.configHover || dm.styleHover;
+    if (!was) return false;
+    dm.configPinned = dm.stylePinned = dm.configHover = dm.styleHover = false;
+    syncDanmakuPopoverState();
+    if (restore) {
+      var active = document.activeElement;
+      var icon = playerQuery('.apd-config-icon');
+      if (icon) focusWhenVisible(icon);
+    }
+    return true;
+  }
+  function installDanmakuA11y() {
+    var p = danmakuPlugin();
+    var root = playerQuery('.artplayer-plugin-danmuku');
+    if (!p || !root || !playerA11y) return;
+    if (!playerA11y.dm) playerA11y.dm = { configPinned: false, stylePinned: false, configHover: false, styleHover: false, timers: [] };
+    var dm = playerA11y.dm;
+    var toggle = root.querySelector('.apd-toggle');
+    if (toggle) { toggle.setAttribute('role', 'button'); toggle.setAttribute('tabindex', '0'); activateOnPress(toggle); }
+    var cfgWrap = root.querySelector('.apd-config'), cfgIcon = root.querySelector('.apd-config-icon'), cfgPanel = root.querySelector('.apd-config-panel');
+    var styWrap = root.querySelector('.apd-style'), styIcon = root.querySelector('.apd-style-icon'), styPanel = root.querySelector('.apd-style-panel');
+    if (cfgIcon) {
+      cfgIcon.setAttribute('role', 'button'); cfgIcon.setAttribute('tabindex', '0');
+      cfgIcon.setAttribute('aria-label', '弹幕设置'); cfgIcon.setAttribute('aria-expanded', 'false');
+      var cfgSvg = cfgIcon.querySelector('svg'); if (cfgSvg) cfgSvg.setAttribute('aria-hidden', 'true');
+      activateOnPress(cfgIcon);
+      cfgIcon.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var next = !dm.configPinned;
+        dm.configPinned = next; dm.configHover = false;
+        if (next) dm.stylePinned = false;
+        syncDanmakuPopoverState();
+        if (next && cfgPanel) { var first = cfgPanel.querySelector('.a11y-dm-range'); if (first) setTimeout(function () { focusWhenVisible(first); }, 0); }
+      });
+    }
+    if (styIcon) {
+      styIcon.setAttribute('role', 'button'); styIcon.setAttribute('tabindex', '0');
+      styIcon.setAttribute('aria-label', '弹幕样式'); styIcon.setAttribute('aria-expanded', 'false');
+      var stySvg = styIcon.querySelector('svg'); if (stySvg) stySvg.setAttribute('aria-hidden', 'true');
+      activateOnPress(styIcon);
+      styIcon.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var next = !dm.stylePinned;
+        dm.stylePinned = next; dm.styleHover = false;
+        if (next) dm.configPinned = false;
+        syncDanmakuPopoverState();
+        if (next && styPanel) { var first = styPanel.querySelector('.apd-mode'); if (first) setTimeout(function () { focusWhenVisible(first); }, 0); }
+      });
+    }
+    if (cfgWrap && !cfgWrap._a11yHoverBound) {
+      cfgWrap._a11yHoverBound = true;
+      cfgWrap.addEventListener('mouseenter', function () { dm.configHover = true; syncDanmakuPopoverState(); });
+      cfgWrap.addEventListener('mouseleave', function () { dm.configHover = false; syncDanmakuPopoverState(); });
+    }
+    if (styWrap && !styWrap._a11yHoverBound) {
+      styWrap._a11yHoverBound = true;
+      styWrap.addEventListener('mouseenter', function () { dm.styleHover = true; syncDanmakuPopoverState(); });
+      styWrap.addEventListener('mouseleave', function () { dm.styleHover = false; syncDanmakuPopoverState(); });
+    }
+    var cfgInner = root.querySelector('.apd-config-panel-inner');
+    if (cfgInner) { cfgInner.setAttribute('role', 'group'); cfgInner.setAttribute('aria-label', '弹幕设置'); }
+    var styInner = root.querySelector('.apd-style-panel-inner');
+    if (styInner) { styInner.setAttribute('role', 'group'); styInner.setAttribute('aria-label', '弹幕样式'); }
+
+    // 配置弹窗：多选类型/开关用 CheckBox；描边与投影互斥用 RadioButton；滑块全部原生 range。
+    var cfgModes = root.querySelector('.apd-config-mode .apd-modes');
+    if (cfgModes) {
+      cfgModes.setAttribute('role', 'group'); cfgModes.setAttribute('aria-label', '屏蔽弹幕类型');
+      Array.prototype.forEach.call(cfgModes.querySelectorAll('.apd-mode'), function (el) {
+        el.setAttribute('role', 'checkbox'); el.setAttribute('tabindex', '0');
+        el.setAttribute('aria-label', '屏蔽' + ((el.textContent || '').trim()) + '弹幕');
+        activateOnPress(el);
+      });
+    }
+    [['.apd-anti-overlap', '防止弹幕重叠'], ['.apd-sync-video', '同步视频速度']].forEach(function (pair) {
+      var el = root.querySelector('.apd-config-panel ' + pair[0]);
+      if (!el) return;
+      el.setAttribute('role', 'checkbox'); el.setAttribute('tabindex', '0'); el.setAttribute('aria-label', pair[1]);
+      activateOnPress(el);
+    });
+    [['.apd-outline-toggle', '弹幕描边'], ['.apd-projection45-toggle', '斜45度投影']].forEach(function (pair) {
+      var el = root.querySelector('.apd-config-panel ' + pair[0]);
+      if (!el) return;
+      el.setAttribute('role', 'radio'); el.setAttribute('tabindex', '0'); el.setAttribute('aria-label', pair[1]);
+      activateOnPress(el);
+    });
+    [['opacity', '弹幕不透明度'], ['margin', '弹幕显示区域'], ['fontSize', '弹幕字号'], ['speed', '弹幕速度'], ['outline', '弹幕描边强度']].forEach(function (pair) { ensureDmRange(p, pair[0], pair[1]); });
+
+    // 样式弹窗：单显示模式/颜色是互斥单选项。
+    var styModes = root.querySelector('.apd-style-mode .apd-modes');
+    if (styModes) {
+      styModes.setAttribute('role', 'radiogroup'); styModes.setAttribute('aria-label', '弹幕显示模式');
+      Array.prototype.forEach.call(styModes.querySelectorAll('.apd-mode'), function (el) {
+        el.setAttribute('role', 'radio'); el.setAttribute('tabindex', '0');
+        el.setAttribute('aria-label', ((el.textContent || '').trim() || '滚动') + '显示');
+        activateOnPress(el);
+      });
+    }
+    var colors = root.querySelector('.apd-style-color .apd-colors');
+    if (colors) {
+      colors.setAttribute('role', 'radiogroup'); colors.setAttribute('aria-label', '弹幕颜色');
+      Array.prototype.forEach.call(colors.querySelectorAll('.apd-color'), function (el) {
+        var hex = String(el.getAttribute('data-color') || '').toUpperCase();
+        var cname = DM_COLOR_NAMES[hex] || hex;
+        el.setAttribute('role', 'radio'); el.setAttribute('tabindex', '0');
+        el.setAttribute('aria-label', '弹幕颜色 ' + cname);
+        activateOnPress(el);
+      });
+    }
+    var input = root.querySelector('.apd-input');
+    if (input) input.setAttribute('aria-label', '发送弹幕内容');
+    var send = root.querySelector('.apd-send');
+    if (send) {
+      send.setAttribute('role', 'button'); send.setAttribute('tabindex', '0'); send.setAttribute('aria-label', '发送弹幕');
+      activateOnPress(send);
+      if (!send._a11yObserver) {
+        var sendObs = new MutationObserver(function () { syncDanmakuA11y(); });
+        sendObs.observe(send, { attributes: true, attributeFilter: ['class'], childList: true, characterData: true, subtree: true });
+        send._a11yObserver = sendObs;
+      }
+    }
+    if (!playerA11y.dmDocBound) {
+      playerA11y.dmDocBound = true;
+      document.addEventListener('pointerdown', function (e) {
+        if (!playerA11y || !playerA11y.dm) return;
+        if (e.target && e.target.closest && (e.target.closest('#player .apd-config') || e.target.closest('#player .apd-style'))) return;
+        if (playerA11y.dm.configPinned || playerA11y.dm.stylePinned || playerA11y.dm.configHover || playerA11y.dm.styleHover) {
+          playerA11y.dm.configPinned = playerA11y.dm.stylePinned = playerA11y.dm.configHover = playerA11y.dm.styleHover = false;
+          syncDanmakuPopoverState();
+        }
+      }, true);
+      document.addEventListener('keydown', function (e) {
+        if (e.key !== 'Escape' || !playerA11y || !playerA11y.dm) return;
+        var dm2 = playerA11y.dm;
+        if (dm2.configPinned || dm2.stylePinned || dm2.configHover || dm2.styleHover) {
+          var active = document.activeElement;
+          var inside = active && active.closest && active.closest('#player .apd-config-panel, #player .apd-style-panel');
+          closeDanmakuPopovers(!!inside);
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
+    }
+    syncDanmakuA11y();
+  }
+  function syncDanmakuA11y() {
+    if (!playerA11y || !playerA11y.dm) return;
+    var p = danmakuPlugin();
+    var root = playerQuery('.artplayer-plugin-danmuku');
+    if (!p || !root) return;
+    var opt = p.option || {};
+    var toggle = root.querySelector('.apd-toggle');
+    if (toggle) toggle.setAttribute('aria-label', opt.visible !== false ? '关闭弹幕' : '打开弹幕');
+    var cfgModes = root.querySelector('.apd-config-mode .apd-modes');
+    if (cfgModes) {
+      var modes = Array.isArray(opt.modes) ? opt.modes : [];
+      Array.prototype.forEach.call(cfgModes.querySelectorAll('.apd-mode'), function (el) {
+        el.setAttribute('aria-checked', modes.indexOf(Number(el.getAttribute('data-mode'))) >= 0 ? 'true' : 'false');
+      });
+    }
+    var anti = root.querySelector('.apd-config-panel .apd-anti-overlap');
+    if (anti) anti.setAttribute('aria-checked', opt.antiOverlap === true ? 'true' : 'false');
+    var syncV = root.querySelector('.apd-config-panel .apd-sync-video');
+    if (syncV) syncV.setAttribute('aria-checked', opt.synchronousPlayback === true ? 'true' : 'false');
+    var outl = root.querySelector('.apd-config-panel .apd-outline-toggle');
+    if (outl) outl.setAttribute('aria-checked', opt.outline === true && opt.projection45 !== true ? 'true' : 'false');
+    var proj = root.querySelector('.apd-config-panel .apd-projection45-toggle');
+    if (proj) proj.setAttribute('aria-checked', opt.projection45 === true ? 'true' : 'false');
+    [['opacity', 'opacity'], ['fontSize', 'fontSize'], ['speed', 'speed'], ['margin', 'margin'], ['outline', 'outline']].forEach(function (pair) {
+      var inp = root.querySelector('.apd-config-' + pair[0] + ' .a11y-dm-range');
+      if (!inp) return;
+      var n = dmCurrentSliderValue(pair[0], opt);
+      inp.value = String(n);
+      inp.setAttribute('aria-valuetext', dmValueText(p, pair[0], n));
+      if (pair[0] === 'outline') inp.disabled = !(opt.projection45 !== true && opt.outline === true);
+    });
+    var styModes = root.querySelector('.apd-style-mode .apd-modes');
+    if (styModes) {
+      Array.prototype.forEach.call(styModes.querySelectorAll('.apd-mode'), function (el) {
+        el.setAttribute('aria-checked', Number(el.getAttribute('data-mode')) === Number(opt.mode) ? 'true' : 'false');
+      });
+    }
+    var colors = root.querySelectorAll('.apd-style-color .apd-color');
+    for (var i = 0; i < colors.length; i++) {
+      colors[i].setAttribute('aria-checked', String(colors[i].getAttribute('data-color') || '').toUpperCase() === String(opt.color || '').toUpperCase() ? 'true' : 'false');
+    }
+    var send = root.querySelector('.apd-send');
+    if (send) send.setAttribute('aria-disabled', send.classList.contains('apd-lock') ? 'true' : 'false');
+    syncDanmakuPopoverState();
+  }
+  function scheduleDanmakuA11ySync() {
+    if (!playerA11y || !playerA11y.dm) return;
+    setTimeout(function () { try { syncDanmakuA11y(); } catch (e) { } }, 0);
+  }
+
+  function syncPlayerA11yStates() {
+    try {
+      syncProgressRange();
+      syncVolumeRange();
+      syncPlayerSettingsMenu(false);
+      syncPanelAria();
+    } catch (e) { }
+  }
+  function installPlayerA11y() {
+    if (!art || playerA11y) return;
+    playerA11y = { dm: null, settingsObserver: null, dmDocBound: false };
+    playerA11y.closePopups = function () {
+      try { closePlayerSettingsMenu(false); } catch (e) { }
+      try { closeDanmakuPopovers(false); } catch (e) { }
+      try { syncVolumeRange(); } catch (e) { }
+    };
+    installArtplayerBuiltins();
+    ensureProgressRange();
+    installVolumeA11y();
+    installDanmakuA11y();
+    if (art.setting) {
+      art.on('setting', function () { setTimeout(function () { syncPlayerSettingsMenu(false); }, 0); });
+    }
+    if (art.events && typeof art.events.proxy === 'function') {
+      var pOn = playerQuery('.apd-toggle');
+      if (pOn && !pOn._a11yStateBound) {
+        pOn._a11yStateBound = true;
+        pOn.addEventListener('click', function () { scheduleDanmakuA11ySync(); });
+      }
+    }
+    art.on('fullscreenWeb', function (on) {
+      var b = playerQuery('.art-control-fullscreenWeb');
+      if (b) b.setAttribute('aria-label', on ? '退出窗口全屏' : '窗口全屏');
+    });
+    art.on('fullscreen', function (on) {
+      var b = playerQuery('.art-control-fullscreen');
+      if (b) b.setAttribute('aria-label', on ? '退出全屏' : '全屏');
+    });
+    art.on('video:volumechange', syncVolumeRange);
+    art.on('artplayerPluginDanmuku:config', scheduleDanmakuA11ySync);
+    art.on('video:loadedmetadata', syncProgressRange);
+    art.on('video:timeupdate', function () { syncProgressRange(); });
+    art.on('seek', syncProgressRange);
+    art.on('play', function () { syncPlayerA11yStates(); });
+    art.on('pause', function () { syncPlayerA11yStates(); });
+    syncPlayerA11yStates();
   }
 
   loadBlockConfig();
