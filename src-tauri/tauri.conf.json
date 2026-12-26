@@ -45,9 +45,17 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "windows": {
+      "nsis": {
+        "installerHooks": "nsis-hooks.nsh"
+      }
+    },
     "resources": {
       "resources/mpv/": "mpv/",
-      "resources/licenses/": "licenses/"
+      "resources/licenses/": "licenses/",
+      "resources/vcrt/msvcp140.dll": "MSVCP140.dll",
+      "resources/vcrt/vcruntime140.dll": "VCRUNTIME140.dll",
+      "resources/vcrt/vcruntime140_1.dll": "VCRUNTIME140_1.dll"
     },
     "fileAssociations": [
       {

@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { toGithubInstallerName } from '../scripts/installer-name.mjs';
 import { publishFreshInstallers } from '../scripts/tauri.mjs';
 import {
@@ -69,6 +70,36 @@ try {
   console.log('installer-filename: ok');
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
+}
+
+// ---- 随包 VC 运行库：干净 Windows 不能依赖系统已装 MSVCP140.dll ----
+{
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const conf = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+  const resources = conf.bundle.resources;
+  const vcrt = {
+    'resources/vcrt/msvcp140.dll': 'MSVCP140.dll',
+    'resources/vcrt/vcruntime140.dll': 'VCRUNTIME140.dll',
+    'resources/vcrt/vcruntime140_1.dll': 'VCRUNTIME140_1.dll',
+  };
+  for (const [source, target] of Object.entries(vcrt)) {
+    assert.equal(resources[source], target, `${source} 必须随安装包放到 $INSTDIR 根（exe 同目录）`);
+    const stat = fs.statSync(path.join(root, 'src-tauri', source));
+    assert.ok(stat.size > 10000, `${source} 不能是空占位文件`);
+    assert.ok(stat.size < 2 * 1024 * 1024, `${source} 超出 x64 CRT 单文件体量，可能拿错了架构`);
+  }
+  console.log('vcrt resources: ok');
+
+  // 卸载/覆盖安装时必须在 Tauri 的 Restart Manager 检查之前结束播放器进程树，
+  // 否则 RmShutdown 要等约 30 秒超时；taskkill /T 同时结束 mpv 子进程。
+  const hookRel = conf.bundle.windows && conf.bundle.windows.nsis && conf.bundle.windows.nsis.installerHooks;
+  assert.equal(hookRel, 'nsis-hooks.nsh');
+  const hooks = fs.readFileSync(path.join(root, 'src-tauri', hookRel), 'utf8');
+  for (const name of ['NSIS_HOOK_PREINSTALL', 'NSIS_HOOK_PREUNINSTALL']) {
+    assert.match(hooks, new RegExp(`!macro ${name}[\\s\\S]*?!insertmacro BplayerStopRunningProcess[\\s\\S]*?!macroend`), `${name} 必须先结束运行中的播放器`);
+  }
+  assert.match(hooks, /taskkill\.exe" \/F \/T \/IM "danmuku-video-player\.exe/);
+  console.log('nsis hooks: ok');
 }
 
 // ---- 静态更新清单 latest.json ----

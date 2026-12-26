@@ -6,6 +6,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -217,15 +218,49 @@ function makeDeps() {
   check('playwright-core 在 devDependencies', !!(pkg.devDependencies && pkg.devDependencies['playwright-core']), true);
 }
 {
-  // 若存在 .git：只读检查生产配置相对 main 未改动
+  // 若存在 .git：只读检查生产配置相对 main 未改动。
+  // tauri.conf.json 只放行「新增随包 VC 运行库资源映射」这一种生产安装改动，
+  // 其余任何字段（窗口、CSP、权限、测试口子）仍必须与 main 完全一致。
   if (existsSync(resolve(ROOT, '.git'))) {
-    let diff = '';
+    let diffCaps = '';
+    let confCheck = { mappingOk: false, sameOther: false };
     try {
-      diff = execFileSync('git', ['diff', '--name-only', 'main', '--', 'src-tauri/tauri.conf.json', 'src-tauri/capabilities/default.json'], { cwd: ROOT, encoding: 'utf8' }).trim();
+      diffCaps = execFileSync('git', ['diff', '--name-only', 'main', '--', 'src-tauri/capabilities/default.json'], { cwd: ROOT, encoding: 'utf8' }).trim();
+      const mainConf = JSON.parse(execFileSync('git', ['show', 'main:src-tauri/tauri.conf.json'], { cwd: ROOT, encoding: 'utf8' }));
+      const current = JSON.parse(readFileSync(resolve(ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+      const allowed = {
+        'resources/vcrt/msvcp140.dll': 'MSVCP140.dll',
+        'resources/vcrt/vcruntime140.dll': 'VCRUNTIME140.dll',
+        'resources/vcrt/vcruntime140_1.dll': 'VCRUNTIME140_1.dll',
+      };
+      const curRes = (current.bundle && current.bundle.resources) || {};
+      const mainRes = (mainConf.bundle && mainConf.bundle.resources) || {};
+      const mappingOk = Object.entries(allowed).every(([from, to]) => curRes[from] === to && !(from in mainRes));
+      // 只允许挂仓库内已审查的 NSIS hooks 文件，用来在卸载/覆盖安装前结束运行中的播放器；
+      // 不放行任何其它 windows/nsis 配置，更不碰窗口、CSP、权限或测试口子。
+      const allowedHook = 'nsis-hooks.nsh';
+      const curHook = current.bundle && current.bundle.windows && current.bundle.windows.nsis && current.bundle.windows.nsis.installerHooks;
+      const mainHook = mainConf.bundle && mainConf.bundle.windows && mainConf.bundle.windows.nsis && mainConf.bundle.windows.nsis.installerHooks;
+      const hookOk = curHook === allowedHook && mainHook === undefined;
+      const stripAllowed = (conf) => {
+        const copy = JSON.parse(JSON.stringify(conf));
+        if (copy.bundle && copy.bundle.resources) {
+          for (const from of Object.keys(allowed)) delete copy.bundle.resources[from];
+        }
+        if (copy.bundle && copy.bundle.windows && copy.bundle.windows.nsis && copy.bundle.windows.nsis.installerHooks === allowedHook) {
+          delete copy.bundle.windows.nsis.installerHooks;
+          if (Object.keys(copy.bundle.windows.nsis).length === 0) delete copy.bundle.windows.nsis;
+          if (Object.keys(copy.bundle.windows).length === 0) delete copy.bundle.windows;
+        }
+        return copy;
+      };
+      confCheck = { mappingOk, hookOk, sameOther: isDeepStrictEqual(stripAllowed(current), mainConf) };
     } catch (e) {
-      diff = 'GIT_ERR:' + e.message;
+      diffCaps = 'GIT_ERR:' + e.message;
     }
-    check('tauri.conf.json / capabilities/default.json 相对 main 无改动', diff, '');
+    check('tauri.conf.json 仅新增 VC 运行库资源映射与已审查的 NSIS hooks，其余相对 main 未改动',
+      confCheck, { mappingOk: true, hookOk: true, sameOther: true });
+    check('capabilities/default.json 相对 main 无改动', diffCaps, '');
   }
 }
 

@@ -32,6 +32,15 @@ Other bundled components
   mpv/vulkan-1.dll        MIT OR Apache-2.0 (see mpv/VulkanRT-License.txt)
   mpv/mpv\fonts.conf      part of the mpv build, GPL-3.0-or-later
   mpv.com                 same binary as mpv.exe, console-subsystem wrapper
+  MSVCP140.dll            Microsoft Visual C++ 2015-2022 Redistributable (x64)
+  VCRUNTIME140.dll        Microsoft Visual C++ 2015-2022 Redistributable (x64)
+  VCRUNTIME140_1.dll      Microsoft Visual C++ 2015-2022 Redistributable (x64)
+
+  The three VC runtime DLLs (version 14.44.35211.0) are redistributed unmodified
+  from Microsoft Visual Studio 2022 Build Tools (Microsoft.VC143.CRT). They are
+  installed next to the application executable for app-local deployment, so a
+  clean Windows installation without the VC++ Redistributable can still start
+  the player.
 
 The application source code itself is also GPL-3.0-or-later and is available
 from the project repository.
