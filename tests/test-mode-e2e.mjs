@@ -186,7 +186,7 @@ async function main() {
     try {
       regBefore = execFileSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'Danmuku Video Player'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     } catch (e) { regBefore = 'MISSING'; }
-    const asset = { name: 'Danmuku.Video.Player_2.0.1_x64-setup.exe', size: 1, sha256: '0'.repeat(64), url: 'https://example.invalid/x.exe' };
+    const asset = { name: 'Danmuku.Video.Player-v2.0.1-win-x64.exe', size: 1, sha256: '0'.repeat(64), url: 'https://example.invalid/x.exe' };
     const cases = [
       ['updater_check', {}],
       ['updater_download', { asset }],

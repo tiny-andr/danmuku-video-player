@@ -97,10 +97,10 @@ assert.deepEqual(api.loadUpdatePrefs(store), { autoCheck: true, skippedVersion: 
 
 // 安装包可验证性：缺 SHA-256 / 大小 / 非 https / 路径非法都拒绝
 const good = {
-  name: 'Danmuku.Video.Player_2.1.0_x64-setup.exe',
+  name: 'Danmuku.Video.Player-v2.1.0-win-x64.exe',
   size: 38989973,
   sha256: 'a'.repeat(64),
-  url: 'https://github.com/tiny-andr/danmuku-video-player/releases/download/v2.1.0/Danmuku.Video.Player_2.1.0_x64-setup.exe',
+  url: 'https://github.com/tiny-andr/danmuku-video-player/releases/download/v2.1.0/Danmuku.Video.Player-v2.1.0-win-x64.exe',
 };
 assert.equal(api.isUpdateAssetVerifiable(good), true);
 assert.equal(api.isUpdateAssetVerifiable(null), false);
@@ -110,8 +110,18 @@ assert.equal(api.isUpdateAssetVerifiable({ ...good, sha256: 'g'.repeat(64) }), f
 assert.equal(api.isUpdateAssetVerifiable({ ...good, size: 0 }), false);
 assert.equal(api.isUpdateAssetVerifiable({ ...good, size: '123' }), false);
 assert.equal(api.isUpdateAssetVerifiable({ ...good, url: 'http://example.invalid/a.exe' }), false);
-assert.equal(api.isUpdateAssetVerifiable({ ...good, name: '../Danmuku.Video.Player_2.1.0_x64-setup.exe' }), false);
+assert.equal(api.isUpdateAssetVerifiable({ ...good, name: '../Danmuku.Video.Player-v2.1.0-win-x64.exe' }), false);
 assert.equal(api.isUpdateAssetVerifiable({ ...good, name: 'other.exe' }), false);
+assert.equal(api.isUpdateAssetVerifiable({ ...good, name: 'Danmuku.Video.Player_2.1.0_x64-setup.exe' }), false, '旧 NSIS 名不再可自动安装');
+assert.equal(api.isUpdateAssetVerifiable({ ...good, name: 'DanmukuVideoPlayer-Setup-2.1.0.exe' }), false, '旧 Inno 的 -Setup-版本号 命名不再可自动安装');
+assert.equal(api.isUpdateAssetVerifiable({ ...good, name: 'Danmuku.Video.Player-2.1.0-win-x64.exe' }), false, '文件名缺少版本 v 前缀');
+assert.equal(api.isUpdateAssetVerifiable({ ...good, name: 'Danmuku.Video.Player-vv2.1.0-win-x64.exe' }), false, '版本 v 前缀不能重复');
+assert.equal(api.isUpdateAssetVerifiable({ ...good, name: 'Danmuku.Video.Player-v2.1.0-win-arm64.exe' }), false, '平台/架构必须是 win-x64');
+assert.equal(api.isUpdateAssetVerifiable({ ...good, name: 'Danmuku.Video.Player-v2.1.0-windows-x64.exe' }), false, '平台标签不能写成 windows');
+assert.equal(api.isUpdateAssetVerifiable({ ...good, name: 'Danmuku.Video.Player-v2.1.0-beta-win-x64.exe' }), false);
+assert.equal(api.isUpdateAssetVerifiable({ ...good, name: 'Danmuku.Video.Player-v2.1.0-win-x64.exe.part' }), false);
+assert.equal(api.isUpdateAssetVerifiable({ ...good, url: 'https://user:pass@example.invalid/a.exe' }), false);
+assert.equal(api.isUpdateAssetVerifiable({ ...good, url: 'http://example.invalid/a.exe' }), false);
 
 assert.equal(api.updatePercent(0, 100), 0);
 assert.equal(api.updatePercent(50, 200), 25);

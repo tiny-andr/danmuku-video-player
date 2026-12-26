@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager};
 mod autostart;
 mod blocking;
 mod hostwnd;
+mod installer_exit;
 mod ipc;
 mod native_danmaku;
 mod open_file;
@@ -1584,6 +1585,12 @@ fn test_rpc_result(
     Ok(())
 }
 
+/// 前端把断点位置等易失状态写完后回执，安装器退出握手线程随即放行 Tauri 正常退出。
+#[tauri::command]
+fn installer_shutdown_ack() {
+    installer_exit::acknowledge_exit();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 单实例 + 命令行参数转发交给官方插件（2.5.x）：
@@ -1616,7 +1623,7 @@ pub fn run() {
     } else {
         builder
     };
-    builder
+    let app = builder
         .manage(open_file::PendingOpen::default())
         .manage(updater::VerifiedDownload::default())
         .invoke_handler(tauri::generate_handler![
@@ -1676,11 +1683,17 @@ pub fn run() {
             window_set_fullscreen,
             test_mode_info,
             test_ui_ready,
-            test_rpc_result
+            test_rpc_result,
+            installer_shutdown_ack
         ])
         .manage(MpvState::default())
         .manage(Arc::new(testctl::TestRuntime::default()))
         .setup(|app| {
+            // 正常启动时顺手清掉上次更新留下的暂存/半成品；安装器可能仍被系统映射片刻，
+            // 删不掉的文件留到下次启动再试，不能因此影响启动。
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                updater::cleanup_stale_updates(&data_dir.join("updates"));
+            }
             // 窗口标题带上版本号。不写进 tauri.conf.json 是因为那里发版时要手改，
             // 而版本号的唯一真相是 Cargo.toml —— 从这里取永远不会对不上。
             // 前端改 document.title 不会同步到窗口标题，所以只能在后端设。
@@ -1776,15 +1789,20 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|app, event| {
-            // 退出事件兜底清理：正常关窗 / /v1/shutdown 的 app.exit(0) 都走这里，
-            // 保证 discovery 删除、pending RPC 收敛、mpv/mock 进程回收。
-            if let tauri::RunEvent::Exit = event {
-                app.state::<Arc<testctl::TestRuntime>>().stop();
-                app.state::<MpvState>().shutdown();
-            }
-        });
+        .expect("error while building tauri application");
+    // 主线程事件循环即将开跑：安装器的隐藏锚窗建在当前线程，Tauri 的消息泵会分发它的
+    // WM_APP+64；生命周期互斥体从此刻一直持有到进程退出。
+    if let Err(e) = installer_exit::install(app.handle().clone()) {
+        eprintln!("[installer-lifecycle] 退出握手初始化失败：{e}");
+    }
+    app.run(|app, event| {
+        // 退出事件兜底清理：正常关窗 / /v1/shutdown / 安装器温和退出的 exit(0) 都走这里，
+        // 保证 discovery 删除、pending RPC 收敛、mpv/mock 进程回收。
+        if let tauri::RunEvent::Exit = event {
+            app.state::<Arc<testctl::TestRuntime>>().stop();
+            app.state::<MpvState>().shutdown();
+        }
+    });
 }
 
 #[cfg(test)]

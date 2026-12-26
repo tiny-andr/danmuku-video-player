@@ -218,48 +218,47 @@ function makeDeps() {
   check('playwright-core 在 devDependencies', !!(pkg.devDependencies && pkg.devDependencies['playwright-core']), true);
 }
 {
-  // 若存在 .git：只读检查生产配置相对 main 未改动。
-  // tauri.conf.json 只放行「新增随包 VC 运行库资源映射」这一种生产安装改动，
-  // 其余任何字段（窗口、CSP、权限、测试口子）仍必须与 main 完全一致。
+  // 生产一致性：打包层已从 Tauri NSIS 迁到 installer/*.iss，因此只允许
+  // bundle 的 active/targets/publisher/windows/fileAssociations 这些打包字段变化；
+  // 窗口、CSP、权限、测试口子等其余配置仍必须与 main 完全一致。
+  const confRaw = readFileSync(resolve(ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8');
+  const current = JSON.parse(confRaw);
+  const packaging = {
+    active: current.bundle.active,
+    targets: current.bundle.targets,
+    publisher: current.bundle.publisher,
+    nsis: !!(current.bundle.windows && current.bundle.windows.nsis),
+    associations: Array.isArray(current.bundle.fileAssociations),
+  };
+  check('Tauri 只编应用：bundle.active=false / targets=[] / 无 NSIS / 无通用 Video 关联',
+    packaging, { active: false, targets: [], publisher: 'tiny-andr', nsis: false, associations: false });
+  {
+    const vcrt = {
+      'resources/vcrt/msvcp140.dll': 'MSVCP140.dll',
+      'resources/vcrt/vcruntime140.dll': 'VCRUNTIME140.dll',
+      'resources/vcrt/vcruntime140_1.dll': 'VCRUNTIME140_1.dll',
+    };
+    const curRes = current.bundle.resources || {};
+    check('VC 运行库三件套仍显式映射到 exe 同目录', Object.entries(vcrt).every(([from, to]) => curRes[from] === to), true);
+  }
   if (existsSync(resolve(ROOT, '.git'))) {
     let diffCaps = '';
-    let confCheck = { mappingOk: false, sameOther: false };
+    let sameOther = false;
     try {
       diffCaps = execFileSync('git', ['diff', '--name-only', 'main', '--', 'src-tauri/capabilities/default.json'], { cwd: ROOT, encoding: 'utf8' }).trim();
       const mainConf = JSON.parse(execFileSync('git', ['show', 'main:src-tauri/tauri.conf.json'], { cwd: ROOT, encoding: 'utf8' }));
-      const current = JSON.parse(readFileSync(resolve(ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'));
-      const allowed = {
-        'resources/vcrt/msvcp140.dll': 'MSVCP140.dll',
-        'resources/vcrt/vcruntime140.dll': 'VCRUNTIME140.dll',
-        'resources/vcrt/vcruntime140_1.dll': 'VCRUNTIME140_1.dll',
-      };
-      const curRes = (current.bundle && current.bundle.resources) || {};
-      const mainRes = (mainConf.bundle && mainConf.bundle.resources) || {};
-      const mappingOk = Object.entries(allowed).every(([from, to]) => curRes[from] === to && !(from in mainRes));
-      // 只允许挂仓库内已审查的 NSIS hooks 文件，用来在卸载/覆盖安装前结束运行中的播放器；
-      // 不放行任何其它 windows/nsis 配置，更不碰窗口、CSP、权限或测试口子。
-      const allowedHook = 'nsis-hooks.nsh';
-      const curHook = current.bundle && current.bundle.windows && current.bundle.windows.nsis && current.bundle.windows.nsis.installerHooks;
-      const mainHook = mainConf.bundle && mainConf.bundle.windows && mainConf.bundle.windows.nsis && mainConf.bundle.windows.nsis.installerHooks;
-      const hookOk = curHook === allowedHook && mainHook === undefined;
-      const stripAllowed = (conf) => {
+      const stripPackaging = (conf) => {
         const copy = JSON.parse(JSON.stringify(conf));
-        if (copy.bundle && copy.bundle.resources) {
-          for (const from of Object.keys(allowed)) delete copy.bundle.resources[from];
-        }
-        if (copy.bundle && copy.bundle.windows && copy.bundle.windows.nsis && copy.bundle.windows.nsis.installerHooks === allowedHook) {
-          delete copy.bundle.windows.nsis.installerHooks;
-          if (Object.keys(copy.bundle.windows.nsis).length === 0) delete copy.bundle.windows.nsis;
-          if (Object.keys(copy.bundle.windows).length === 0) delete copy.bundle.windows;
+        if (copy.bundle) {
+          for (const key of ['active', 'targets', 'publisher', 'windows', 'fileAssociations']) delete copy.bundle[key];
         }
         return copy;
       };
-      confCheck = { mappingOk, hookOk, sameOther: isDeepStrictEqual(stripAllowed(current), mainConf) };
+      sameOther = isDeepStrictEqual(stripPackaging(current), stripPackaging(mainConf));
     } catch (e) {
       diffCaps = 'GIT_ERR:' + e.message;
     }
-    check('tauri.conf.json 仅新增 VC 运行库资源映射与已审查的 NSIS hooks，其余相对 main 未改动',
-      confCheck, { mappingOk: true, hookOk: true, sameOther: true });
+    check('tauri.conf.json 仅打包字段迁移到 Inno，窗口/CSP/权限等其余相对 main 未改动', sameOther, true);
     check('capabilities/default.json 相对 main 无改动', diffCaps, '');
   }
 }

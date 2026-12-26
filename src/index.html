@@ -4547,8 +4547,8 @@ var mpvDragTimer = null;
     return /^[0-9a-fA-F]{64}$/.test(sha)
       && typeof asset.size === 'number' && isFinite(asset.size) && asset.size > 0
       && name.indexOf('/') < 0 && name.indexOf('\\') < 0 && name.indexOf('..') < 0
-      && /^Danmuku\.Video\.Player_.+_x64-setup\.exe$/.test(name)
-      && /^https:\/\//i.test(url);
+      && /^Danmuku\.Video\.Player-v\d+\.\d+(?:\.\d+)*-win-x64\.exe$/.test(name)
+      && /^https:\/\/[^\s\\]+$/i.test(url) && url.indexOf('@') < 0;
   }
 
   function updatePercent(done, total) {
@@ -5064,6 +5064,12 @@ var mpvDragTimer = null;
     }
     T.event.listen('bplayer://open-file', function (ev) {
       if (typeof ev.payload === 'string') openFromCommandLine(ev.payload);
+    });
+    // 安装器/自升级的温和退出：先把断点的 5 秒节流落盘，再回执让后端走 Tauri 正常退出。
+    // 设置等其他 localStorage 写入本来就是同步的；这里不能再弹确认框或拒绝关闭。
+    T.event.listen('bplayer://graceful-exit', function () {
+      try { saveResumePosition(); } catch (e) { /* 退出阶段尽力落盘，不让单点异常挡住安装 */ }
+      try { invoke('installer_shutdown_ack').catch(function () {}); } catch (e) { /* 旧后端无此命令时由超时兜底 */ }
     });
     // 首帧画完再让后端把窗口显示出来（窗口以 visible=false 启动，避免 WebView2
     // 还没画出页面时先闪一下白底）。双 rAF 保证这一帧真的出过，慢机器也不会露白。

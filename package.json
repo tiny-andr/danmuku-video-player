@@ -5,7 +5,8 @@
   "description": "Danmuku Video Player 本地视频 + 弹幕播放器（Tauri 桌面版）",
   "scripts": {
     "dev": "tauri dev",
-    "build": "node scripts/tauri.mjs build",
+    "build": "pwsh -NoProfile -File installer/build.ps1",
+    "build:app": "node scripts/tauri.mjs build --no-bundle",
     "test:packaging": "node tests/installer-filename.mjs",
     "test:danmaku": "node tests/danmaku-dedupe.mjs",
     "test:seek": "node tests/danmaku-seek.mjs",

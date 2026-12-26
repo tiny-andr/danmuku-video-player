@@ -13,7 +13,12 @@ use windows_sys::Win32::System::Registry::{
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE_NAME: &str = "Danmuku Video Player";
+/// 安装器 [Registry] 写入的 Run 值名必须与这里一致（见 tests/installer-filename.mjs）。
+pub(crate) const VALUE_NAME: &str = "Danmuku Video Player";
+/// 任务管理器/设置里禁用过启动项时，Windows 会在 Explorer 下记录一条二进制状态；
+/// 只删 Run 再写回不够，系统仍可能按禁用状态跳过启动。重新启用时一并清掉本值。
+const STARTUP_APPROVED_RUN_KEY: &str = r"Software\Microsoft\Windows\Explorer\StartupApproved\Run";
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -38,6 +43,16 @@ fn exists() -> bool {
     rc == 0
 }
 
+fn clear_startup_approved() -> Result<(), String> {
+    let key = wide(STARTUP_APPROVED_RUN_KEY);
+    let name = wide(VALUE_NAME);
+    let rc = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER as HKEY, key.as_ptr(), name.as_ptr()) };
+    if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
+        return Err(format!("清理启动审批状态失败（错误码 {rc}）"));
+    }
+    Ok(())
+}
+
 fn set(enable: bool) -> Result<bool, String> {
     let key = wide(RUN_KEY);
     let name = wide(VALUE_NAME);
@@ -59,12 +74,14 @@ fn set(enable: bool) -> Result<bool, String> {
         if rc != 0 {
             return Err(format!("写注册表失败（错误码 {rc}）"));
         }
+        clear_startup_approved()?;
     } else {
         let rc = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER as HKEY, key.as_ptr(), name.as_ptr()) };
         // 值本来就不存在也算成功
-        if rc != 0 && rc != 2 {
+        if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
             return Err(format!("删注册表项失败（错误码 {rc}）"));
         }
+        clear_startup_approved()?;
     }
     Ok(exists())
 }
@@ -79,4 +96,19 @@ pub fn set_autostart(enable: bool) -> Result<bool, String> {
     // 测试模式禁止写 HKCU Run 键：自动化跑一遍不能改掉用户的开机启动配置。
     crate::testmode::guard("set_autostart")?;
     set(enable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_value_contract_matches_installer() {
+        assert_eq!(VALUE_NAME, "Danmuku Video Player");
+        assert_eq!(RUN_KEY, r"Software\Microsoft\Windows\CurrentVersion\Run");
+        assert_eq!(
+            STARTUP_APPROVED_RUN_KEY,
+            r"Software\Microsoft\Windows\Explorer\StartupApproved\Run"
+        );
+    }
 }

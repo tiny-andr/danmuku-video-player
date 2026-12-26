@@ -1,9 +1,12 @@
-//! 软件更新：读取静态版本清单、下载安装包并校验 SHA-256、启动安装程序。
+//! 软件更新：读取静态版本清单、下载安装包并校验大小与 SHA-256、启动 Inno 安装程序。
 //!
 //! 清单固定放在 GitHub Release 的 `latest.json` 资产里（普通文件下载，不走 GitHub
-//! REST API，因此不受匿名 API 每小时 60 次限流）。清单是信任锚：安装包下载地址以后
-//! 即使换成 CDN/镜像，只要清单里的 sha256 与大小对得上，被替换的文件就装不上。
-//! 缺 SHA-256 / 大小或字段不合法时直接拒绝下载，不写盘、不发请求。
+//! REST API，因此不受匿名 API 每小时 60 次限流）。清单是完整性信任锚：安装包下载地址
+//! 以后即使换成 CDN/镜像，只要清单里的 sha256 与大小对得上才可安装。摘要不是发布者
+//! 身份；Authenticode 签名由外部证书/发布流水线负责，客户端不伪造这一保证。
+//!
+//! 暂存放应用自己的用户数据目录 `updates\`：先流式写 `<name>.part`，实际字节数与
+//! SHA-256 都匹配后才原子改名为最终安装器。校验通过到执行前还会再核对一次文件指纹。
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -14,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub const MANIFEST_URL: &str =
     "https://github.com/tiny-andr/danmuku-video-player/releases/latest/download/latest.json";
@@ -22,10 +25,18 @@ pub const RELEASES_PAGE: &str = "https://github.com/tiny-andr/danmuku-video-play
 const UA: &str = "Danmuku-Video-Player-Updater";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_BUF: usize = 64 * 1024;
-const ASSET_PREFIX: &str = "Danmuku.Video.Player_";
-const ASSET_SUFFIX: &str = "_x64-setup.exe";
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_NOTES_CHARS: usize = 8192;
+const MAX_URL_BYTES: usize = 2048;
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+// 固定安装包命名：<产品名称>-v<版本号>-<平台>-<架构>.exe（Windows x64 为 win-x64）。
+// 文件名里的 v 是固定前缀，清单 version 字段仍是不带 v 的数字点分版本。
+const ASSET_PREFIX: &str = "Danmuku.Video.Player-v";
+const ASSET_TARGET_SUFFIX: &str = "-win-x64.exe";
 const WINDOWS_PLATFORM: &str = "windows-x64";
+const UPDATE_STAGE_DIR: &str = "updates";
 
 static CRYPTO_INIT: Once = Once::new();
 
@@ -53,18 +64,35 @@ pub struct FoundUpdate {
     pub asset: UpdateAsset,
 }
 
-/// 最近一次下载并通过大小 + SHA-256 校验的安装包路径。
-/// `updater_install` 只认这份路径，不接受前端随手传任意 exe 来执行。
-#[derive(Default)]
-pub struct VerifiedDownload {
-    path: Mutex<Option<PathBuf>>,
+#[derive(Debug, Clone)]
+struct VerifiedInstaller {
+    path: PathBuf,
+    size: u64,
+    sha256: String,
 }
 
-fn download_dir() -> PathBuf {
-    std::env::temp_dir().join("bplayer-updater")
+/// 最近一次下载并通过大小 + SHA-256 校验的安装包。`updater_install` 只认这份状态，
+/// 不接受前端随手传任意 exe；执行前重新核对文件仍是那份普通的、大小和摘要一致的字节。
+#[derive(Default)]
+pub struct VerifiedDownload {
+    inner: Mutex<Option<VerifiedInstaller>>,
+}
+
+pub fn installer_name_for(version: &str) -> String {
+    format!("{ASSET_PREFIX}{version}{ASSET_TARGET_SUFFIX}")
+}
+
+/// 清单版本必须是严格的点分数字（允许一个前导 v/V），至少两段，每段是十进制数字。
+fn is_strict_version(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u64>().is_ok())
 }
 
 /// 按点分隔的数字比较，缺的段当 0；与前端 `compareVersions` 口径一致。
+/// 传入清单的版本会先经过 `is_strict_version`，这里不对非法字符串做宽松解释。
 pub fn compare_versions(a: &str, b: &str) -> i32 {
     let pa = version_parts(a);
     let pb = version_parts(b);
@@ -79,45 +107,30 @@ pub fn compare_versions(a: &str, b: &str) -> i32 {
     0
 }
 
-fn version_parts(v: &str) -> Vec<i64> {
-    v.split('.').map(js_parse_int).collect()
+fn version_parts(v: &str) -> Vec<u64> {
+    v.split('.')
+        .map(|p| if is_strict_version(v) { p.parse::<u64>().unwrap_or(0) } else { 0 })
+        .collect()
 }
 
-/// `parseInt(part, 10) || 0` 的 Rust 版本：跳过前导空白与符号，取最长数字前缀。
-fn js_parse_int(part: &str) -> i64 {
-    let bytes = part.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && (bytes[i] as char).is_ascii_whitespace() {
-        i += 1;
-    }
-    let mut neg = false;
-    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
-        neg = bytes[i] == b'-';
-        i += 1;
-    }
-    let start = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if start == i {
-        return 0;
-    }
-    let n: i64 = part[start..i].parse().unwrap_or(i64::MAX);
-    if neg {
-        -n
-    } else {
-        n
-    }
-}
-
-/// 安装包名必须是我们自己发布的 NSIS 安装包命名，且不能带路径分隔符/上跳。
-/// 防止缺字段或恶意清单把任意文件名（例如 `..\..\x.exe`）带进临时目录。
+/// 安装包名必须是本应用的新 Inno 安装器命名，且是纯 ASCII 文件名。
+/// 防止缺字段或恶意清单把任意文件名/路径带进暂存目录。
 fn is_installer_asset(name: &str) -> bool {
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
+    if name.is_empty()
+        || name.len() > 160
+        || !name.is_ascii()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':' || b == b'*' || b == b'?' || b == b'"' || b == b'<' || b == b'>' || b == b'|')
+    {
         return false;
     }
     match name.strip_prefix(ASSET_PREFIX) {
-        Some(rest) => rest.len() > ASSET_SUFFIX.len() && rest.ends_with(ASSET_SUFFIX),
+        Some(rest) => match rest.strip_suffix(ASSET_TARGET_SUFFIX) {
+            Some(ver) => is_strict_version(ver),
+            None => false,
+        },
         None => false,
     }
 }
@@ -125,13 +138,32 @@ fn is_installer_asset(name: &str) -> bool {
 fn asset_digest_ok(asset: &UpdateAsset) -> bool {
     is_installer_asset(&asset.name)
         && asset.size > 0
+        && asset.size <= MAX_INSTALLER_BYTES
         && asset.sha256.len() == 64
         && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// True when the asset has both a usable digest/size and an HTTPS download URL.
+/// 仅接受结构明确的 HTTPS URL：无用户名密码、空白/控制字符、反斜杠，长度有界。
+/// 固定清单源与清单内资产地址都必须通过这里；本机回环 HTTP 只在单元测试的私有下载函数里模拟。
+fn is_safe_https_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > MAX_URL_BYTES || !url.starts_with("https://") {
+        return false;
+    }
+    if !url.bytes().all(|b| b > 0x20 && b != 0x7f) || url.contains('\\') {
+        return false;
+    }
+    let rest = &url["https://".len()..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    true
+}
+
+/// True when the asset has both a usable digest/size, the expected Inno installer name,
+/// and an HTTPS download URL without credentials/control characters.
 pub fn asset_is_verifiable(asset: &UpdateAsset) -> bool {
-    asset_digest_ok(asset) && asset.url.starts_with("https://")
+    asset_digest_ok(asset) && is_safe_https_url(&asset.url)
 }
 
 pub fn missing_digest_message() -> String {
@@ -151,6 +183,7 @@ fn download_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .try_proxy_from_env(true)
         .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(READ_TIMEOUT)
         .build()
 }
 
@@ -161,21 +194,47 @@ fn http_error(err: ureq::Error) -> String {
     }
 }
 
-/// 解析静态清单；只有清单版本高于 `current_version` 才返回 `Some`。
-/// 同时兼容按平台分列的 `platforms.windows-x64` 和单平台简写 `asset`。
+fn read_manifest_body(response: ureq::Response) -> Result<String, String> {
+    let mut reader = response.into_reader().take((MAX_MANIFEST_BYTES + 1) as u64);
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取更新清单失败：{e}"))?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err("更新清单超过大小上限，已拒绝".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "更新清单不是有效的 UTF-8 文本".to_string())
+}
+
+/// 解析静态清单；只有清单版本严格高于 `current_version` 才返回 `Some`。
+/// 格式为 `platforms.windows-x64`（另兼容旧的单平台 `asset` 简写，但命名仍必须是新 Inno 包）。
 fn parse_manifest(text: &str, current_version: &str) -> Result<Option<FoundUpdate>, String> {
+    if text.len() > MAX_MANIFEST_BYTES {
+        return Err("更新清单超过大小上限，已拒绝".to_string());
+    }
     let manifest: Value =
         serde_json::from_str(text).map_err(|e| format!("更新清单不是有效 JSON：{e}"))?;
-    let tag = manifest.get("version").and_then(Value::as_str).unwrap_or("");
+    let tag = manifest
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "更新清单缺少 version".to_string())?;
     let version = tag
         .strip_prefix('v')
         .or_else(|| tag.strip_prefix('V'))
         .unwrap_or(tag)
-        .trim()
         .to_string();
     if version.is_empty() {
         return Err("更新清单缺少 version".to_string());
     }
+    if !is_strict_version(&version) {
+        return Err(format!("更新清单版本号不是严格的数字点分格式：{tag}"));
+    }
+    let notes = match manifest.get("notes") {
+        None => String::new(),
+        Some(Value::String(s)) if s.chars().count() <= MAX_NOTES_CHARS => s.clone(),
+        Some(Value::String(_)) => return Err("更新说明超过长度上限".to_string()),
+        Some(_) => return Err("更新说明 notes 必须是字符串".to_string()),
+    };
     if compare_versions(&version, current_version) <= 0 {
         return Ok(None);
     }
@@ -184,34 +243,31 @@ fn parse_manifest(text: &str, current_version: &str) -> Result<Option<FoundUpdat
         .and_then(|p| p.get(WINDOWS_PLATFORM))
         .or_else(|| manifest.get("asset"))
         .ok_or_else(|| "更新清单缺少 Windows 安装包信息".to_string())?;
+    if !platform.is_object() {
+        return Err("更新清单里的 Windows 安装包信息格式不正确".to_string());
+    }
     let name = platform
         .get("name")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
+        .ok_or_else(|| "更新清单缺少安装包名称".to_string())?
         .to_string();
-    if !is_installer_asset(&name) {
+    if !is_installer_asset(&name) || name != installer_name_for(&version) {
         return Err(format!("更新清单里的安装包名称不合法：{name}"));
     }
     let url = platform
         .get("url")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
+        .ok_or_else(|| "更新清单缺少安装包下载地址".to_string())?
         .to_string();
     if url.is_empty() {
         return Err("更新清单缺少安装包下载地址".to_string());
     }
-    if !url.starts_with("https://") {
-        return Err("更新清单里的安装包下载地址不是 HTTPS".to_string());
+    if !is_safe_https_url(&url) {
+        return Err("更新清单里的安装包下载地址不是安全合法的 HTTPS URL".to_string());
     }
     Ok(Some(FoundUpdate {
         version,
-        notes: manifest
-            .get("notes")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        notes,
         asset: UpdateAsset {
             name,
             size: platform.get("size").and_then(Value::as_u64).unwrap_or(0),
@@ -231,13 +287,16 @@ fn check_with_agent(
     url: &str,
     current_version: &str,
 ) -> Result<Option<FoundUpdate>, String> {
+    if !is_safe_https_url(url) && !url.starts_with("http://127.0.0.1:") {
+        return Err("更新清单地址必须是 HTTPS".to_string());
+    }
     let response = agent
         .get(url)
         .set("User-Agent", UA)
         .set("Accept", "application/json")
         .call()
         .map_err(http_error)?;
-    let body = response.into_string().map_err(|e| e.to_string())?;
+    let body = read_manifest_body(response)?;
     parse_manifest(&body, current_version)
 }
 
@@ -247,8 +306,33 @@ pub fn check(current_version: &str) -> Result<Option<FoundUpdate>, String> {
     check_with_agent(&agent, MANIFEST_URL, current_version)
 }
 
-/// 下载安装包到 `dir`，边下边回报进度；大小与 SHA-256 都对上才返回路径。
-/// 校验失败/中途失败会删除半成品，绝不把未校验的文件留给安装步骤。
+/// 生产暂存目录：应用自己的用户数据目录下 `updates\`，绝不写安装目录或系统临时目录。
+fn staging_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法定位应用数据目录：{e}"))?;
+    Ok(base.join(UPDATE_STAGE_DIR))
+}
+
+/// 正常启动时清理上次下载/安装遗留的暂存和半成品。只清本应用 `updates\` 目录里的普通文件；
+/// 安装器刚结束时可能仍被映射片刻，删不掉就静默留到下一次启动。
+pub fn cleanup_stale_updates(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+/// 下载安装包到 `dir`，边下边回报进度；大小与 SHA-256 都对上才返回最终安装器路径。
+/// 下载期间只写 `<name>.part`；失败/取消/超限/写盘/校验错误清理半成品和暂存目录，
+/// 校验通过后才原子改名，绝不把未校验的字节留给安装步骤。
 pub fn download(
     asset: &UpdateAsset,
     dir: &Path,
@@ -271,11 +355,12 @@ fn download_with_agent(
     if !asset_digest_ok(asset) {
         return Err(missing_digest_message());
     }
-    fs::create_dir_all(dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    fs::create_dir_all(dir).map_err(|e| format!("创建更新暂存目录失败：{e}"))?;
     let target = dir.join(&asset.name);
-    if target.exists() {
-        let _ = fs::remove_file(&target);
-    }
+    let part = dir.join(format!("{}.part", asset.name));
+    // 清掉上一次失败或同名的残留，只允许本次校验通过的字节留在最终路径。
+    let _ = fs::remove_file(&target);
+    let _ = fs::remove_file(&part);
     let result = (|| -> Result<(), String> {
         let response = agent
             .get(&asset.url)
@@ -288,7 +373,7 @@ fn download_with_agent(
             .filter(|n| *n > 0)
             .unwrap_or(asset.size);
         let mut reader = response.into_reader();
-        let mut file = File::create(&target).map_err(|e| format!("创建安装包文件失败：{e}"))?;
+        let mut file = File::create(&part).map_err(|e| format!("创建安装包临时文件失败：{e}"))?;
         let mut buf = vec![0u8; READ_BUF];
         let mut done: u64 = 0;
         let mut next_report: u64 = 0;
@@ -306,13 +391,14 @@ fn download_with_agent(
                 ));
             }
             file.write_all(&buf[..n])
-                .map_err(|e| format!("写入安装包失败：{e}"))?;
+                .map_err(|e| format!("写入安装包临时文件失败：{e}"))?;
             if done >= next_report {
                 on_progress(done, total);
                 next_report = done + 128 * 1024;
             }
         }
-        file.flush().map_err(|e| format!("写入安装包失败：{e}"))?;
+        file.flush().map_err(|e| format!("写入安装包临时文件失败：{e}"))?;
+        file.sync_all().map_err(|e| format!("落盘安装包临时文件失败：{e}"))?;
         drop(file);
         on_progress(done, total);
         if done != asset.size {
@@ -321,13 +407,15 @@ fn download_with_agent(
                 asset.size
             ));
         }
-        let got = sha256_file(&target)?;
+        let got = sha256_file(&part)?;
         if !got.eq_ignore_ascii_case(&asset.sha256) {
             return Err("安装包 SHA-256 校验失败，文件可能被篡改或下载不完整。".to_string());
         }
+        fs::rename(&part, &target).map_err(|e| format!("保存已校验安装包失败：{e}"))?;
         Ok(())
     })();
     if let Err(err) = result {
+        let _ = fs::remove_file(&part);
         let _ = fs::remove_file(&target);
         return Err(err);
     }
@@ -350,34 +438,43 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// NSIS /S 静默安装，/R 让 Tauri 安装器安装完自动重开程序；
-/// 开头等 2 秒是为了让当前进程先完全退出、释放 exe 文件占用。
-fn install_command_line(installer: &Path) -> String {
-    format!(
-        "timeout /t 2 /nobreak >nul & \"{}\" /S /R",
-        installer.display()
-    )
+/// Inno 的静默自升级参数：/SILENT 给进度但不要求交互；/WAITPID 让安装器等本进程完全退出；
+/// /RELAUNCH=1 只在本次显式请求时由安装器装完拉起新版；/NORESTART 只抑制系统重启。
+fn installer_args(pid: u32) -> Vec<String> {
+    vec![
+        "/SILENT".to_string(),
+        "/NORESTART".to_string(),
+        format!("/WAITPID={pid}"),
+        "/RELAUNCH=1".to_string(),
+    ]
 }
 
+fn verify_before_launch(verified: &VerifiedInstaller) -> Result<(), String> {
+    let meta = fs::metadata(&verified.path)
+        .map_err(|e| format!("校验通过的安装包已不可用：{e}"))?;
+    if !meta.is_file() {
+        return Err("校验通过的安装包路径不再是普通文件".to_string());
+    }
+    if meta.len() != verified.size {
+        return Err("安装包在下载校验后大小发生变化，已拒绝启动".to_string());
+    }
+    let got = sha256_file(&verified.path)?;
+    if !got.eq_ignore_ascii_case(&verified.sha256) {
+        return Err("安装包在下载校验后摘要发生变化，已拒绝启动".to_string());
+    }
+    Ok(())
+}
+
+/// 启动已校验安装器并在成功后由调用方发起本应用正常退出；失败时保持运行并返回可读错误。
 pub fn install_and_restart(installer: &Path) -> Result<(), String> {
     if !installer.is_file() {
         return Err(format!("安装包不存在：{}", installer.display()));
     }
-    let line = install_command_line(installer);
-    let mut command = crate::proc::hidden_command("cmd.exe");
-    command.arg("/c");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.raw_arg(&line);
-    }
-    #[cfg(not(windows))]
-    {
-        command.arg(&line);
-    }
-    command
+    let args = installer_args(std::process::id());
+    std::process::Command::new(installer)
+        .args(&args)
         .spawn()
-        .map(|_| ())
+        .map(|_child| ())
         .map_err(|e| format!("无法启动安装程序：{e}"))
 }
 
@@ -413,8 +510,9 @@ pub async fn updater_download(
     state: State<'_, VerifiedDownload>,
 ) -> Result<String, String> {
     crate::testmode::guard("updater_download")?;
+    let dir = staging_dir(&app)?;
+    let asset_for_state = asset.clone();
     let verified = crate::blocking::blocking(move || -> Result<PathBuf, String> {
-        let dir = download_dir();
         let mut last_emit = Instant::now() - Duration::from_secs(1);
         let path = download(&asset, &dir, |done, total| {
             let now = Instant::now();
@@ -429,7 +527,15 @@ pub async fn updater_download(
         Ok(path)
     })
     .await??;
-    *state.path.lock().unwrap_or_else(|e| e.into_inner()) = Some(verified.clone());
+    let meta = fs::metadata(&verified).map_err(|e| format!("校验后的安装包不可用：{e}"))?;
+    if !meta.is_file() || meta.len() != asset_for_state.size {
+        return Err("校验后的安装包状态异常，已拒绝安装".to_string());
+    }
+    *state.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(VerifiedInstaller {
+        path: verified.clone(),
+        size: asset_for_state.size,
+        sha256: asset_for_state.sha256.to_ascii_lowercase(),
+    });
     Ok(verified.to_string_lossy().into_owned())
 }
 
@@ -439,14 +545,20 @@ pub async fn updater_install(
     state: State<'_, VerifiedDownload>,
 ) -> Result<(), String> {
     crate::testmode::guard("updater_install")?;
-    let path = {
-        let guard = state.path.lock().unwrap_or_else(|e| e.into_inner());
+    let verified = {
+        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .clone()
             .ok_or_else(|| "还没有校验通过的更新安装包".to_string())?
     };
-    crate::blocking::blocking(move || install_and_restart(&path)).await??;
-    app.exit(0);
+    crate::blocking::blocking(move || {
+        verify_before_launch(&verified)?;
+        install_and_restart(&verified.path)
+    })
+    .await??;
+    // 安装器进程已成功创建；现在才让本应用走真正正常退出（前端落盘 → Tauri Exit → mpv quit）。
+    // 若上面的 spawn 失败会提前返回 Err，应用保持运行，绝不先退出。
+    crate::installer_exit::request_graceful_exit(app);
     Ok(())
 }
 
@@ -461,15 +573,20 @@ mod tests {
     use super::*;
 
     fn sample_manifest(version: &str) -> String {
+        // 清单的 version 可带一个前导 v；规范化后的数值版本才用于派生安装包文件名和 tag URL。
+        let numeric = version
+            .strip_prefix('v')
+            .or_else(|| version.strip_prefix('V'))
+            .unwrap_or(version);
         json!({
             "version": version,
             "notes": "修复若干问题\n优化播放",
             "platforms": {
                 "windows-x64": {
-                    "name": format!("Danmuku.Video.Player_{version}_x64-setup.exe"),
+                    "name": installer_name_for(numeric),
                     "size": 123u64,
                     "sha256": "a".repeat(64),
-                    "url": format!("https://github.com/tiny-andr/danmuku-video-player/releases/download/v{version}/Danmuku.Video.Player_{version}_x64-setup.exe")
+                    "url": format!("https://github.com/tiny-andr/danmuku-video-player/releases/download/v{numeric}/{}", installer_name_for(numeric))
                 }
             }
         })
@@ -483,7 +600,7 @@ mod tests {
         assert_eq!(compare_versions("2.9.9", "2.10.0"), -1);
         assert_eq!(compare_versions("2.0.0", "2.0.0"), 0);
         assert_eq!(compare_versions("2.0.1", "2.0.0"), 1);
-        assert_eq!(compare_versions("2.x.0", "2.0.0"), 0);
+        assert!(!is_strict_version("2.x.0"));
     }
 
     #[test]
@@ -492,10 +609,7 @@ mod tests {
         let found = parse_manifest(&text, "2.0.0").unwrap().unwrap();
         assert_eq!(found.version, "2.1.0");
         assert!(found.notes.contains("修复"));
-        assert_eq!(
-            found.asset.name,
-            "Danmuku.Video.Player_2.1.0_x64-setup.exe"
-        );
+        assert_eq!(found.asset.name, "Danmuku.Video.Player-v2.1.0-win-x64.exe");
         assert_eq!(found.asset.size, 123);
         assert!(asset_is_verifiable(&found.asset));
         assert_eq!(parse_manifest(&text, "2.1.0").unwrap(), None);
@@ -517,7 +631,7 @@ mod tests {
             "version": "2.1.0",
             "notes": "n",
             "asset": {
-                "name": "Danmuku.Video.Player_2.1.0_x64-setup.exe",
+                "name": installer_name_for("2.1.0"),
                 "size": 1,
                 "sha256": "b".repeat(64),
                 "url": "https://example.invalid/a.exe"
@@ -535,15 +649,44 @@ mod tests {
         assert!(parse_manifest("not json", "2.0.0").is_err());
         assert!(parse_manifest("{}", "2.0.0").is_err());
         assert!(parse_manifest(r#"{"version":"2.1.0"}"#, "2.0.0").is_err());
+        assert!(parse_manifest(&sample_manifest("2.1.0-beta"), "2.0.0").is_err());
+        assert!(parse_manifest(&sample_manifest("v1.2.3"), "2.0.0").is_ok());
+        assert!(parse_manifest(&sample_manifest("3"), "2.0.0").is_err());
 
         let mut bad_name: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
         bad_name["platforms"]["windows-x64"]["name"] = "evil.exe".into();
         assert!(parse_manifest(&bad_name.to_string(), "2.0.0").is_err());
 
+        // 旧 NSIS 名、旧 Inno 的 -Setup-版本号 命名以及缺 v/平台/架构的变体都不接受
+        let mut legacy_nsis_name: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
+        legacy_nsis_name["platforms"]["windows-x64"]["name"] = "Danmuku.Video.Player_2.1.0_x64-setup.exe".into();
+        assert!(parse_manifest(&legacy_nsis_name.to_string(), "2.0.0").is_err());
+
+        let mut old_inno_name: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
+        old_inno_name["platforms"]["windows-x64"]["name"] = "DanmukuVideoPlayer-Setup-2.1.0.exe".into();
+        assert!(parse_manifest(&old_inno_name.to_string(), "2.0.0").is_err());
+
+        for bad_variant in [
+            "Danmuku.Video.Player-2.1.0-win-x64.exe",
+            "Danmuku.Video.Player-vv2.1.0-win-x64.exe",
+            "Danmuku.Video.Player-v2.1.0-win-arm64.exe",
+            "Danmuku.Video.Player-v2.1.0-windows-x64.exe",
+            "Danmuku.Video.Player-Setup-v2.1.0-win-x64.exe",
+        ] {
+            let mut variant: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
+            variant["platforms"]["windows-x64"]["name"] = bad_variant.into();
+            assert!(parse_manifest(&variant.to_string(), "2.0.0").is_err(), "accepted variant: {bad_variant}");
+        }
+
         let mut traversal: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
         traversal["platforms"]["windows-x64"]["name"] =
-            "Danmuku.Video.Player_..\\evil_x64-setup.exe".into();
+            "Danmuku.Video.Player-v..\\evil.exe".into();
         assert!(parse_manifest(&traversal.to_string(), "2.0.0").is_err());
+
+        let mut mismatch_version: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
+        mismatch_version["platforms"]["windows-x64"]["name"] =
+            "Danmuku.Video.Player-v9.9.9-win-x64.exe".into();
+        assert!(parse_manifest(&mismatch_version.to_string(), "2.0.0").is_err());
 
         let mut no_url: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
         no_url["platforms"]["windows-x64"]["url"] = "".into();
@@ -552,12 +695,26 @@ mod tests {
         let mut http_url: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
         http_url["platforms"]["windows-x64"]["url"] = "http://example.invalid/a.exe".into();
         assert!(parse_manifest(&http_url.to_string(), "2.0.0").is_err());
+
+        let mut userinfo_url: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
+        userinfo_url["platforms"]["windows-x64"]["url"] =
+            "https://user:pass@example.invalid/a.exe".into();
+        assert!(parse_manifest(&userinfo_url.to_string(), "2.0.0").is_err());
+
+        let mut ctl_url: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
+        ctl_url["platforms"]["windows-x64"]["url"] =
+            "https://example.invalid/a.exe\n".into();
+        assert!(parse_manifest(&ctl_url.to_string(), "2.0.0").is_err());
+
+        let mut bad_notes: Value = serde_json::from_str(&sample_manifest("2.1.0")).unwrap();
+        bad_notes["notes"] = 123.into();
+        assert!(parse_manifest(&bad_notes.to_string(), "2.0.0").is_err());
     }
 
     #[test]
     fn missing_digest_or_size_is_not_verifiable() {
         let base = UpdateAsset {
-            name: "Danmuku.Video.Player_2.1.0_x64-setup.exe".into(),
+            name: installer_name_for("2.1.0"),
             size: 123,
             sha256: "a".repeat(64),
             url: "https://example.invalid/a.exe".into(),
@@ -571,15 +728,44 @@ mod tests {
         let mut no_size = base.clone();
         no_size.size = 0;
         assert!(!asset_is_verifiable(&no_size));
+        let mut huge = base.clone();
+        huge.size = MAX_INSTALLER_BYTES + 1;
+        assert!(!asset_is_verifiable(&huge));
         let mut http = base.clone();
         http.url = "http://example.invalid/a.exe".into();
         assert!(!asset_is_verifiable(&http));
+        for bad_url in [
+            "https://user:pass@example.invalid/a.exe",
+            "https://example.invalid/a b.exe",
+            "https://example.invalid/a.exe\n",
+            "https://example.invalid/a\\b.exe",
+            "https:///nohost.exe",
+        ] {
+            let mut u = base.clone();
+            u.url = bad_url.into();
+            assert!(!asset_is_verifiable(&u), "url={bad_url}");
+        }
+        for bad_name in [
+            "Danmuku.Video.Player-v2.1.0-win-x64.exe.part",
+            "../Danmuku.Video.Player-v2.1.0-win-x64.exe",
+            "Danmuku.Video.Player-v2.1.0-win-x64.exe:evil",
+            "Danmuku.Video.Player-v2.1.0-beta-win-x64.exe",
+            "Danmuku.Video.Player-v2.1.0-win-arm64.exe",
+            "Danmuku.Video.Player_2.1.0_x64-setup.exe",
+            "DanmukuVideoPlayer-Setup-2.1.0.exe",
+            "Danmuku.Video.Player-2.1.0-win-x64.exe",
+            "Danmuku.Video.Player-vv2.1.0-win-x64.exe",
+        ] {
+            let mut n = base.clone();
+            n.name = bad_name.to_string();
+            assert!(!asset_is_verifiable(&n), "name={bad_name}");
+        }
     }
 
     #[test]
     fn download_refuses_asset_without_digest_before_any_request() {
         let asset = UpdateAsset {
-            name: "Danmuku.Video.Player_2.1.0_x64-setup.exe".into(),
+            name: installer_name_for("2.1.0"),
             size: 0,
             sha256: String::new(),
             url: "http://127.0.0.1:9/never-requested.exe".into(),
@@ -596,11 +782,64 @@ mod tests {
     }
 
     #[test]
-    fn installer_command_waits_for_exit_then_silent_restart() {
-        let line = install_command_line(Path::new(r"C:\Temp\a b\setup.exe"));
-        assert!(line.contains("timeout /t 2"));
-        assert!(line.contains(r#""C:\Temp\a b\setup.exe" /S /R"#));
+    fn installer_command_uses_inno_silent_handoff_arguments() {
+        let args = installer_args(4242);
+        assert_eq!(
+            args,
+            vec![
+                "/SILENT".to_string(),
+                "/NORESTART".to_string(),
+                "/WAITPID=4242".to_string(),
+                "/RELAUNCH=1".to_string()
+            ]
+        );
+        let source = include_str!("updater.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(!production.contains("timeout /t"));
+        assert!(!production.contains("/S /R\""));
         assert!(install_and_restart(Path::new(r"C:\does\not\exist.exe")).is_err());
+    }
+
+    #[test]
+    fn verify_before_launch_detects_post_download_tamper() {
+        let dir = std::env::temp_dir().join(format!(
+            "bplayer-updater-reverify-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(installer_name_for("2.1.0"));
+        fs::write(&path, b"verified-bytes").unwrap();
+        let good = VerifiedInstaller {
+            path: path.clone(),
+            size: 14,
+            sha256: hex::encode(Sha256::digest(b"verified-bytes")),
+        };
+        assert!(verify_before_launch(&good).is_ok());
+        fs::write(&path, b"tampered-byte!").unwrap(); // 同样 14 字节，只改内容
+        assert!(verify_before_launch(&good).is_err());
+        fs::write(&path, b"different-length").unwrap();
+        assert!(verify_before_launch(&good).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(verify_before_launch(&good).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_updates_removes_only_staging_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "bplayer-updater-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old.exe"), b"old").unwrap();
+        fs::write(dir.join("new.exe.part"), b"part").unwrap();
+        cleanup_stale_updates(&dir);
+        assert!(!dir.join("old.exe").exists());
+        assert!(!dir.join("new.exe.part").exists());
+        assert!(!dir.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -622,7 +861,7 @@ mod tests {
         });
         let sha = hex::encode(Sha256::digest(&body));
         let asset = UpdateAsset {
-            name: "Danmuku.Video.Player_2.1.0_x64-setup.exe".into(),
+            name: installer_name_for("2.1.0"),
             size: body.len() as u64,
             sha256: sha,
             url: format!("http://{addr}/installer.exe"),
@@ -639,6 +878,7 @@ mod tests {
         let path = download_with_agent(&agent, &asset, &dir, |d, _| saw_done = d).unwrap();
         assert_eq!(fs::read(&path).unwrap(), body);
         assert_eq!(saw_done, body.len() as u64);
+        assert!(!dir.join(format!("{}.part", asset.name)).exists());
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -661,7 +901,7 @@ mod tests {
             let _ = std::io::Write::write_all(&mut stream, &body_for_server);
         });
         let asset = UpdateAsset {
-            name: "Danmuku.Video.Player_2.1.0_x64-setup.exe".into(),
+            name: installer_name_for("2.1.0"),
             size: body.len() as u64,
             sha256: "0".repeat(64),
             url: format!("http://{addr}/installer.exe"),
@@ -676,7 +916,48 @@ mod tests {
             .build();
         let err = download_with_agent(&agent, &asset, &dir, |_, _| {}).expect_err("must reject");
         assert!(err.contains("SHA-256"), "{err}");
-        assert!(!dir.join(&asset.name).exists(), "bad file must be deleted");
+        assert!(!dir.join(&asset.name).exists(), "bad final file must not exist");
+        assert!(!dir.join(format!("{}.part", asset.name)).exists(), "part must be cleaned");
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_oversize_failure_cleans_part() {
+        let body = vec![b'x'; 64];
+        let body_for_server = body.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_for_server.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+            let _ = std::io::Write::write_all(&mut stream, &body_for_server);
+        });
+        // 声明大小比服务器返回的小 → 边写边超限，必须删 .part
+        let asset = UpdateAsset {
+            name: installer_name_for("2.1.0"),
+            size: 16,
+            sha256: hex::encode(Sha256::digest(&body)),
+            url: format!("http://{addr}/installer.exe"),
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "bplayer-updater-oversize-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .build();
+        let err = download_with_agent(&agent, &asset, &dir, |_, _| {}).expect_err("must reject oversize");
+        assert!(err.contains("大小"), "{err}");
+        assert!(!dir.join(&asset.name).exists());
+        assert!(!dir.join(format!("{}.part", asset.name)).exists());
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

@@ -43,13 +43,9 @@
     }
   },
   "bundle": {
-    "active": true,
-    "targets": ["nsis"],
-    "windows": {
-      "nsis": {
-        "installerHooks": "nsis-hooks.nsh"
-      }
-    },
+    "active": false,
+    "targets": [],
+    "publisher": "tiny-andr",
     "resources": {
       "resources/mpv/": "mpv/",
       "resources/licenses/": "licenses/",
@@ -57,14 +53,6 @@
       "resources/vcrt/vcruntime140.dll": "VCRUNTIME140.dll",
       "resources/vcrt/vcruntime140_1.dll": "VCRUNTIME140_1.dll"
     },
-    "fileAssociations": [
-      {
-        "ext": ["mp4", "m4v", "webm", "mov", "mkv", "avi", "ts", "flv", "wmv", "mpg", "mpeg"],
-        "name": "Video",
-        "description": "视频文件",
-        "role": "Viewer"
-      }
-    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
